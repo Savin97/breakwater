@@ -20,7 +20,12 @@ backtesting/artifacts/
 testing/testing_results/
 testing/testing_results/**
 data/subscribers.txt
-
+data/benzinga_earnings/
+data/benzinga_earnings/**
+data/benzinga_features/
+data/benzinga_features/**
+data/vendor/
+data/snapshots/
 # misc stuff
 .DS_Store
 .env
