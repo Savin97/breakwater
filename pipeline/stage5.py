@@ -15,10 +15,12 @@ def stage5(df):
     generate_full_parquet(df)
     generate_reports(df)
     generate_calendar(df)
-    generate_weekly_earnings_chart()
     generate_last_week_results(df=df)
     generate_public_track_record(df=df)
     generate_streamlit_df(df)
+    # Must follow generate_streamlit_df: the chart reads output/upcoming_df.parquet, which
+    # that call writes. Run before it, the chart silently draws the PREVIOUS run's week.
+    generate_weekly_earnings_chart()
     save_predictions_snapshot(df)
     print("Stage 5 DONE")
     return df

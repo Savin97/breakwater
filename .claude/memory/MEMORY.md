@@ -8,6 +8,57 @@ Entries are updated at the end of each session. Most recent first.
 - [Social media strategy](social_media_strategy.md) — platforms, cadence, content rules, weekly workflow (added Jun 9, 2026)
 - [Reddit/X marketing playbook](reddit_marketing_playbook.md) — comment tone, data angles, soft Breakwater plug, real examples from Jun 23 2026 (MU, FDX, NKE, NOW)
 
+## 2026-11-29 — X posts: results for Nov 23 week + radar for Nov 30 week
+
+- Pipeline had already run Sun Nov 29 20:48 (prices thru Fri Nov 27, calls saved, run_week 11-23).
+- Results scored from frozen `predictions` rows (Nov 23 batch) against **yfinance closes**, not DB:
+  DB's Nov 23 bar is the intraday-price bug (HPE 47.78 vs 48.02, CRWD 204.78 vs 208.97). The
+  auto `last_week_results.txt` is wrong because of it (HPE "ERN +16.8%" is a pre-report run-up).
+- 3d from last pre-announcement close: HA DELL +7.3, WDAY +1.5; Elev HPQ +15.1, HPE -11.0
+  (-16.3 d1), ADSK -1.5; Normal ADI -8.6 (-17.4 d1), DLTR +6.8 (+11.2 d1), BBY 7.4, J -7.0,
+  DE 6.6, MDT -5.3, SJM -4.5, A 2.3. 8%+: Elev 2/3, HA 0/2, Normal 1/8. **CRWD left out** (call
+  logged after it reported).
+- CPRT's Nov 19 date was wrong; the real date is Dec 1 BMO, so the earlier "CPRT +0.7%" result was not an earnings move.
+- This week: HA ULTA, NTAP★, CRM★; Elev COO, CPRT. Drafts in session scratchpad (not durable).
+- Still open: the frozen-call results tool (todo.txt), the intraday-close fix, the save_predictions `announce_ts_ny > now` fix.
+
+## 2026-11-23 — Weekly run (week of Nov 23) + X posts; two integrity bugs found, NOT fixed
+
+- Ran `main.py` (yfinance ingest) Mon ~14:00 ET, market open. Exit 0. Wrote ≤140-char X threads
+  (radar + last-week results) to scratchpad; user posts them by hand.
+- **Results must come from frozen calls, not a re-score.** `analysis/last_week_results.py` reads
+  tiers from the CURRENT full_df. The right source is `predictions_first_call` joined to prices,
+  anchored on the last close BEFORE `announce_ts_ny` (BMO -> prior close). The model's own
+  `reaction_3d` anchors on close(earnings_date), so it MISSES the day-0 move of every BMO reporter
+  (TSN +8.7% showed as +1.9%). Scratch script did this; user's todo.txt asks for it as a real tool.
+- **BUG: intraday price stored as the close.** A run during market hours inserts today's partial
+  price and the insert-only ingest never corrects it. Nov 16 rows are wrong (TSN 62.67 vs 63.95,
+  INTU 348.02 vs 345.56); Nov 23 rows will be too. Fix: skip/overwrite today's bar if market open.
+- **BUG: post-announcement call recorded.** CRWD reported 2026-11-23 pre-market (05:00, EPS in DB,
+  -10.7% intraday) and was scored + saved to `predictions.duckdb` the same afternoon as High Alert.
+  save_predictions clamps to `>= today`, should be `announce_ts_ny > now`. Row not deleted — user's call.
+- Last week (frozen 0.3.1 calls, thru Fri Nov 20, SPY -8.6% that week): High Alert NVDA -19.3%,
+  WSM -15.2%, PANW +6.4% (3/3 >=5%, 2/3 >=8%); Elevated KEYS -7.1%, CPRT +0.7%; Normal misses
+  INTU -12.8%, TSN +8.7%, TJX +8.0%.
+- Marketing rules: `marketing/positioning.md` (Jul) supersedes the stricter Jun
+  `social_media_strategy.md` — Breakwater name + historical base rates are allowed.
+
+## 2026-11-08 — Weekly run (week of Nov 9); stale-chart bug fixed in stage5
+
+- **Bug fixed (uncommitted at time of writing):** `pipeline/stage5.py` called
+  `generate_weekly_earnings_chart()` BEFORE `generate_streamlit_df()`, but the chart reads
+  `output/upcoming_df.parquet`, which that call writes, so every published weekly chart was
+  drawn from the PREVIOUS run's upcoming_df. Visible symptom this week: the chart showed TECH (which
+  had already reported Nov 6) and left out TDG, with percentiles off by about 1. The chart call now runs after
+  the export. Any chart already posted from an earlier run may have used week-old data.
+- **Hazard:** do NOT call `generate_weekly_earnings_chart()` standalone in a fresh process.
+  Its table writes call `get_run_output_dir()`, which rmtree's today's `output_<date>/` on
+  first call per process, wiping the PDFs, recent_calls.json and the PNG it just saved. I did this
+  by accident; recovered by re-running stages 2-5. `social_media_strategy.md`'s
+  "run report/chart_weekly.py" step is stale (the file is `analysis/chart_weekly.py`) and dangerous.
+- This run did `main.py` + a stage 2-5 rescore only. NOT done: droplet parquet push,
+  recent_calls.json push, weekly digest email (the rest of `scripts/full_workflow.sh`).
+
 ## 2026-09-04/05 — First full end-to-end run; digest + predictions scoped to a work week
 
 **THE CHAIN WORKS END TO END.** `full_workflow.sh` ran: pipeline -> 5 PDFs -> parquets
