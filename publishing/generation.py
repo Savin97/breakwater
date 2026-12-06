@@ -381,9 +381,11 @@ def live_problem(gen_dir, db_path=None) -> str | None:
     Proven recorded = the directory exists here, every file matches its manifest, the
     receipt is valid and bound to that manifest, archived.json names this generation and
     its artifact, and the prediction archive at `db_path` (default: config's, i.e. the
-    canonical one) holds every call this generation published. Anything else is a reason
+    canonical one) holds every call this generation published CORRECTLY
+    (archive_calls.verify_archive: its own intact row, or an identical verified call
+    published before it). Anything else is a reason
     to refuse replacing it."""
-    from publishing.archive_calls import unrecorded_calls      # imports this module
+    from publishing.archive_calls import verify_archive      # imports this module
     gen_dir = Path(gen_dir)
     if not gen_dir.is_dir():
         return (f"its directory {gen_dir} is not on this machine, so nothing proves its "
@@ -401,7 +403,14 @@ def live_problem(gen_dir, db_path=None) -> str | None:
     if (not isinstance(rec, dict) or rec.get("generation_id") != pub.generation_id
             or rec.get("artifact_sha256") != pub.artifact_sha256):
         return "its archived.json does not name this generation and artifact"
-    missing = unrecorded_calls(pub, db_path or config.PREDICTIONS_DB_PATH)
+    v = verify_archive(pub, db_path or config.PREDICTIONS_DB_PATH)
+    if v["mismatched"]:
+        first = "; ".join(f"{s}: {', '.join(r)}" for s, r in v["mismatched"][:3])
+        return (f"the prediction archive holds {len(v['mismatched'])} row(s) for it that do "
+                f"not match its published calls ({first}) — evidence kept; investigate the "
+                "archive before recording or replacing anything (the archive step refuses "
+                "these rows rather than overwrite them)")
+    missing = v["missing"]
     if missing:
         return (f"the prediction archive lacks {len(missing)} of its published call(s) "
                 f"({', '.join(missing[:8])}{' …' if len(missing) > 8 else ''})")

@@ -206,3 +206,51 @@ MNST Elevated → Normal (pending calls included). BKNG/CVNA 2026-02-18 −96.4%
 the seam again. A later `since=` repair recomputes the factor from earlier rows and would
 undo it — but with the old rule nothing recorded the error, so nothing would have prompted
 one. The new rule refuses and records it instead.
+
+## 10. Repair recorded per stock; archive verified field by field (2026-12-06)
+
+**Partial repair.** The repair run wrote one database-wide `price_repairs` row even when a
+stock was not reconciled (AES: Yahoo returned nothing in the 2026-12-03 download), and
+ordinary ingestion only asked whether that row existed. Reproduced with the 2705f77 code on
+a synthetic legacy DB (`output/fixes_2026_12_06/repro/`): repair run with AES unavailable →
+marker `(1 reconciled, not reconciled: AES)`; AES served again → the ordinary run fetched it
+from 2026-11-02 (the routine 45-day window), so its mid-session 2026-10-26 row stayed 1.7%
+off (87.16 vs 85.70) and its calls were scored from the unrepaired history.
+
+Now `price_repaired_stocks` records, per stock and in the same transaction as its prices,
+that a reconciliation whose window started on or before 2026-02-09 (or a full first load)
+succeeded. A stock with rows dated on or before 2026-02-11 and no record still needs the
+repair (`stocks_requiring_repair`): every ingestion run, ordinary or targeted, gives it the
+repair window again (through the same evidence rule — a refusal is an open integrity issue,
+stage 2 stops), and until it succeeds the production event frame withholds its outcomes
+(status `unavailable_price_unrepaired`): all of them for an active stock, so its upcoming call
+is **Unscored** by Model B's own rule (not dropped, not Normal); for an inactive stock only the
+horizons that touch a session after 2026-02-11 (Alpha Vantage-only outcomes are unaffected
+by the legacy damage). The database-wide row now means only "the full repair run happened";
+it still gates ordinary ingestion on the legacy DB so the first repair goes through the
+backup-and-verify procedure.
+
+**Revalidated** (`output/fixes_2026_12_06/repair/`, same offline download as §9, today
+2026-11-27): 480 reconciled, 397 basis changes, 0 refused; 480 per-stock records; still
+requiring the repair: AES (active) and the 22 inactive stocks; rerun 0 basis changes, 0 rows
+changed; a routine run afterwards changed no stored row and gave only AES the repair
+window. Event frame against §9's: for the 480 repaired stocks **0 differences** (outcomes,
+statuses, raw signal, priors, score, tier, cutoff — BKNG → Elevated and MNST → Normal stand).
+Differences only on the 23 unrepaired stocks: 104 outcomes withheld; **AES's call
+(2027-03-01) Normal → Unscored** (59 → 0 usable priors); 55 retro-scored history rows of
+EPAM and KVUE change tier (internal only; past events never show a score). On the unrepaired
+legacy DB itself (`ingest=False`) every call is Unscored; ordinary ingestion refuses that DB
+anyway.
+
+**Archive verification.** `unrecorded_calls` accepted any row for the event with
+`generation_id = ?` OR `call_sha256 = ?`. Reproduced on 2705f77: a row of the generation with
+its tier and score rewritten still counted (check-live exit 0); `artifact_sha256` and
+`published_at` were never compared; an archive retry over a corrupted row exited 0 ("retried");
+an identical call from a LATER generation made a never-archived earlier one count as
+recorded. Now (`archive_state`) a call is recorded only by this generation's own row with its
+call re-hashed from the stored fields (`CALL_FIELDS`/`call_sha256`), the stored hash, the
+artifact and the receipt's `published_at` all matching — or by an identical call published
+strictly EARLIER with published_at, generation and artifact (not voided). A row that exists
+but differs is a mismatch: the writer refuses (exit 3, nothing written, nothing
+overwritten, archived.json not written) and check-live refuses to replace the generation.
+A generation archived out of order gets its own revision number (max + 1).

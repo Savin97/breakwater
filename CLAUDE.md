@@ -54,7 +54,15 @@ other way round until the rebuild is ready. The user commits; give them the `-m`
   `generation_id`, `artifact_sha256`, `call_sha256`, `revision`; unique on stock +
   earnings_date + generation_id). A retry of the same generation adds nothing; an identical
   call in a later generation adds nothing (the first publication stands); a changed call
-  appends a revision — the original is never overwritten, even the same day. The WRITER
+  appends a revision — the original is never overwritten, even the same day. **A call is
+  recorded only if the archive proves it** (2026-12-06, `archive_state`): this generation's
+  own row with its call RE-HASHED from the stored fields (`CALL_FIELDS`/`call_sha256` — the
+  stored hash is checked, not trusted), the stored hash, `artifact_sha256` and the receipt's
+  `published_at` all matching; or an identical call published STRICTLY EARLIER with
+  published_at, generation and artifact (a later or legacy row proves nothing). A row that is
+  there but differs is a mismatch: the writer refuses (exit 3, nothing written or
+  overwritten, no archived.json) and `check-live` refuses; investigate, never "fix" the row.
+  `testing/test_archive_verification.py`. The WRITER
   (`archive_calls()`, not only the CLI) refuses the canonical DB without a verified receipt
   and off master, and stamps the artifact's model version, not config's. **No age limit**
   (2026-12-03): archiving records what was public, so a verified generation is archived
@@ -289,6 +297,20 @@ Every forward-looking consumer reads the event frame's pending rows (`pending_ev
   `PriceRepairRequired` before fetching anything; the repair (`since` ≤ 2026-02-09, all
   stocks) writes the marker, as does a first load of an empty DB. A targeted repair does not.
   `testing/test_price_basis_evidence.py`.
+- **The repair is recorded per stock** (2026-12-06, audit file §10). The marker only says the
+  full repair RUN happened (with its reconciled count and the stocks it could not reconcile);
+  it guarantees nothing about one stock. `price_repaired_stocks` does: a row is written, in
+  the same transaction as the prices, when a reconciliation from ≤ 2026-02-09 (or a full first
+  load) succeeds for that stock. A stock with rows ≤ 2026-02-11 and no row
+  (`db_utilities.stocks_requiring_repair`: AES when Yahoo had no data, a failed batch, an
+  interrupted run, an inactive stock that becomes active again) gets the repair window on
+  EVERY ingestion run until it succeeds — never the routine 45 days — and meanwhile the
+  production event frame (`build_pipeline_event_frame` → `withhold_unrepaired_outcomes`)
+  withholds its outcomes as `unavailable_price_unrepaired` (all of them if active, so its
+  call is Unscored — kept, never dropped, never Normal; if inactive, the horizons touching a
+  session after 2026-02-11) and tags every row `price_repair_status`. A targeted repair records
+  only its stocks. Never insert a `price_repaired_stocks` row by hand.
+  `testing/test_price_repair_status.py`.
 - **Only completed sessions are stored** (2026-12-03). The yfinance request ends at
   `time_utilities.last_completed_session()` — the last NYSE session whose scheduled close
   (13:00 on early-close days) plus `PRICE_CLOSE_SETTLE_HOURS` (2 h) has passed, from the

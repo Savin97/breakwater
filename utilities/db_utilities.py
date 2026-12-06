@@ -36,6 +36,33 @@ LEGACY_STALE_SCORE_NOTE = (
 # unchanged, and nothing downstream may be built while one is open.
 PRICE_ISSUES_TABLE = "price_integrity_issues"
 
+# The one-time legacy price repair, per stock (ingestion/fetch_prices). Prices stored by
+# the legacy code — Alpha Vantage history through LEGACY_LAST_AV_SESSION, then the
+# append-only yfinance code (mid-session closes, unadjusted splits) — are UNVERIFIED for
+# a stock until a reconciliation whose window starts on or before the repair date (or a
+# full first load) has succeeded for it; that success is recorded here, in the same
+# transaction as the prices it wrote. The database-wide `price_repairs` row only says
+# that the full repair RUN happened (it unlocks ordinary ingestion); it guarantees nothing
+# about any one stock.
+LEGACY_LAST_AV_SESSION = pd.Timestamp("2026-02-11")
+REPAIRED_STOCKS_TABLE = "price_repaired_stocks"
+
+
+def stocks_requiring_repair(con) -> set[str]:
+    """Legacy stocks with no recorded repair: stored rows dated on or before
+    LEGACY_LAST_AV_SESSION (every one of the 503 stocks in the production DB has them) and
+    no row in REPAIRED_STOCKS_TABLE. A stock whose whole history was loaded by the current
+    code is recorded at that load; one stored only after the legacy period is not legacy."""
+    tables = {r[0] for r in con.execute("SELECT table_name FROM information_schema.tables").fetchall()}
+    if "prices" not in tables:
+        return set()
+    have = {r[0] for r in con.execute("SELECT DISTINCT stock FROM prices WHERE date <= ?",
+                                      [LEGACY_LAST_AV_SESSION.date()]).fetchall()}
+    if REPAIRED_STOCKS_TABLE not in tables:
+        return have
+    done = {r[0] for r in con.execute(f"SELECT stock FROM {REPAIRED_STOCKS_TABLE}").fetchall()}
+    return have - done
+
 
 class PriceIntegrityError(RuntimeError):
     """An open price-integrity problem: stage 2 refuses to build anything on it."""

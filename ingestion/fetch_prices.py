@@ -6,7 +6,9 @@ import numpy as np
 import pandas as pd
 import yfinance as yf
 from datetime import datetime, date, timedelta
-from utilities.db_utilities import (PRICE_ISSUES_TABLE, stock_already_in_prices_db, get_max_dates_by_stock,
+from utilities.db_utilities import (PRICE_ISSUES_TABLE, REPAIRED_STOCKS_TABLE, LEGACY_LAST_AV_SESSION,
+                                    stocks_requiring_repair,
+                                    stock_already_in_prices_db, get_max_dates_by_stock,
                                     create_prices_table_if_not_exists)
 from utilities.api_functions import (fetch_daily_adjusted_prices)
 from utilities.data_utilities import get_alpha_vantage_api_key, read_stocks_to_fetch
@@ -186,13 +188,24 @@ BASIS_NOISE_TOL = 1e-5            # spreads above this are logged even when acce
 
 # The one-time repair of the legacy production DB (Alpha Vantage history through
 # LEGACY_LAST_AV_SESSION, then the old append-only yfinance code, with mid-session closes
-# on 2026-10-26, 11-16 and 11-23). Ordinary ingestion refuses such a DB until the repair
-# has run (`price_repairs` marker): a routine 45-day window starting on a mid-session row
-# would otherwise be refused stock by stock, or — before the evidence rule — have baked
-# that row into the history. REQUIRED_REPAIR_SINCE leaves BASIS_EVIDENCE_SESSIONS Alpha
-# Vantage sessions (Feb 9, 10, 11) to establish each factor: from Feb 11 the second and third
-# common rows are the old yfinance appends, on another basis for 26 stocks.
-LEGACY_LAST_AV_SESSION = pd.Timestamp("2026-02-11")
+# on 2026-10-26, 11-16 and 11-23). REQUIRED_REPAIR_SINCE leaves BASIS_EVIDENCE_SESSIONS
+# Alpha Vantage sessions (Feb 9, 10, 11) to establish each factor: from Feb 11 the second
+# and third common rows are the old yfinance appends, on another basis for 26 stocks.
+#
+# Two records, two meanings (2026-12-06):
+#   * per stock, `price_repaired_stocks` (utilities.db_utilities.REPAIRED_STOCKS_TABLE):
+#     a reconciliation whose window started on or before REQUIRED_REPAIR_SINCE — or a full
+#     first load of a stock with no stored rows — SUCCEEDED for it. Written in the same
+#     transaction as its prices. Until then the stock's stored history is unverified: the
+#     event frame withholds its outcomes and its call is Unscored (pipeline/events), and
+#     every ingestion run, ordinary or not, gives it the repair window again — a stock
+#     Yahoo did not serve (AES), a failed batch, an interrupted run, an inactive stock that
+#     becomes active again. It never returns to the short routine window unrepaired.
+#   * database-wide, `price_repairs`: the full repair RUN (all active stocks, since <=
+#     REQUIRED_REPAIR_SINCE) happened, with its reconciled count and the stocks it could
+#     not reconcile. It only unlocks ordinary ingestion on the legacy DB, so the first
+#     repair goes through the backup-and-verify procedure instead of happening in place.
+#     It says nothing about any one stock.
 REQUIRED_REPAIR_SINCE = pd.Timestamp("2026-02-09")
 REPAIR_NAME = "completed_sessions_repair"
 
@@ -271,6 +284,8 @@ def _ensure_basis_log(con):
     con.execute("""CREATE TABLE IF NOT EXISTS price_repairs (
         name TEXT, applied_at TIMESTAMP, since DATE, through DATE,
         reconciled BIGINT, not_reconciled TEXT)""")
+    con.execute(f"""CREATE TABLE IF NOT EXISTS {REPAIRED_STOCKS_TABLE} (
+        stock TEXT, repaired_at TIMESTAMP, window_start DATE, through DATE)""")
 
 
 def require_legacy_repair(con) -> None:
@@ -297,8 +312,10 @@ def require_legacy_repair(con) -> None:
 
 
 def apply_reconciliation(con, stock: str, window_rows: pd.DataFrame, factor: float,
-                         now: datetime) -> dict:
-    """Write one stock's reconciliation in a single transaction."""
+                         now: datetime, repaired: tuple | None = None) -> dict:
+    """Write one stock's reconciliation in a single transaction. `repaired` =
+    (window_start, through) records, in that same transaction, that this reconciliation
+    completed the stock's one-time repair."""
     w = window_rows.copy()
     w["date"] = pd.to_datetime(w["date"]).dt.date
     w.insert(0, "stock", stock)
@@ -319,6 +336,10 @@ def apply_reconciliation(con, stock: str, window_rows: pd.DataFrame, factor: flo
         if factor != 1.0:
             con.execute("INSERT INTO price_basis_log VALUES (?, ?, ?, ?, ?, ?)",
                         [stock, now, factor, rescaled, w["date"].min(), len(w)])
+        if repaired is not None:
+            con.execute(f"DELETE FROM {REPAIRED_STOCKS_TABLE} WHERE stock = ?", [stock])
+            con.execute(f"INSERT INTO {REPAIRED_STOCKS_TABLE} VALUES (?, ?, ?, ?)",
+                        [stock, now, repaired[0], repaired[1]])
         con.unregister("tmp_window")
         con.execute("COMMIT")
     except Exception:
@@ -391,6 +412,7 @@ def incremental_ingest_all_prices_yf(con, since=None, today=None, now=None, stoc
     repairing = since is not None and pd.Timestamp(since) <= REQUIRED_REPAIR_SINCE
     if not repairing:
         require_legacy_repair(con)
+    needs_repair = stocks_requiring_repair(con)
     through = pd.Timestamp(last_completed_session(now))
     if today is not None:
         through = min(through, pd.Timestamp(today).normalize())
@@ -407,8 +429,17 @@ def incremental_ingest_all_prices_yf(con, since=None, today=None, now=None, stoc
         s_last = last.get(stock)
         if s_last is None:
             return pd.Timestamp(STOCKS_START_DATE)
-        return min(today - pd.Timedelta(days=RECONCILE_LOOKBACK_DAYS),
-                   pd.Timestamp(s_last) - pd.Timedelta(days=RECONCILE_OVERLAP_DAYS))
+        routine = min(today - pd.Timedelta(days=RECONCILE_LOOKBACK_DAYS),
+                      pd.Timestamp(s_last) - pd.Timedelta(days=RECONCILE_OVERLAP_DAYS))
+        if stock in needs_repair:                  # never back to routine unrepaired
+            return min(routine, REQUIRED_REPAIR_SINCE)
+        return routine
+
+    pending_repair = sorted(set(stocks) & needs_repair)
+    if pending_repair and not repairing:
+        logger.warning(f"Prices: {len(pending_repair)} stock(s) still need the one-time repair "
+                       f"and get the window from {REQUIRED_REPAIR_SINCE.date()}: "
+                       f"{', '.join(pending_repair)}")
 
     results, failed, rejected, unverified = [], [], {}, []
     for batch_start in range(0, len(stocks), BATCH_SIZE):
@@ -449,7 +480,10 @@ def incremental_ingest_all_prices_yf(con, since=None, today=None, now=None, stoc
                     logger.warning(f"{stock}: basis factor accepted; its {BASIS_EVIDENCE_SESSIONS} "
                                    f"evidence sessions agree within {spread:.1e} "
                                    f"(tolerance {BASIS_EVIDENCE_TOL:.0e})")
-            results.append(apply_reconciliation(con, stock, rows, factor, now))
+            repaired = None
+            if stored.empty or starts[stock] <= REQUIRED_REPAIR_SINCE:
+                repaired = (starts[stock].date(), through.date())
+            results.append(apply_reconciliation(con, stock, rows, factor, now, repaired))
             # A recorded problem is cleared only by a window reaching back as far as the
             # one that was refused (the extended repair), never by a shorter routine one.
             con.execute(f"DELETE FROM {PRICE_ISSUES_TABLE} WHERE stock = ? AND window_start >= ?",
@@ -471,6 +505,10 @@ def incremental_ingest_all_prices_yf(con, since=None, today=None, now=None, stoc
         logger.warning(f"  provider rows rejected before writing: {rejected}")
     if unverified:
         logger.error(f"  basis NOT established, left unchanged: {', '.join(sorted(unverified))}")
+    still = sorted(set(stocks) & stocks_requiring_repair(con))
+    if still:
+        logger.warning(f"  still WITHOUT the one-time repair (outcomes withheld, calls "
+                       f"Unscored until a later run repairs them): {', '.join(still)}")
     open_issues = con.execute(f"SELECT stock, window_start FROM {PRICE_ISSUES_TABLE} "
                               "ORDER BY stock").fetchall()
     if open_issues:

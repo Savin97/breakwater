@@ -21,7 +21,24 @@ done*, replace it with the thing being done.
   (tickers, scores, outcomes) explained the score-ceiling problem instantly after
   several paragraphs of AUCs and confidence intervals had not.
 
-## Current state — updated 2026-12-03
+## Current state — updated 2026-12-06
+
+- **2026-12-06, repair recorded per stock + archive verified field by field, UNCOMMITTED on
+  methodology-rebuild** (on top of 2705f77; nothing merged, pushed, deployed, mailed;
+  canonical DBs, reference, snapshot, output/ parquets unchanged). Write-up:
+  `output/fixes_2026_12_06/REPORT.md` (§9 = production repair procedure, supersedes Dec 3b
+  §6; §10 = commit message). (1) `price_repaired_stocks`: a stock is repaired only when its
+  own reconciliation from ≤ 2026-02-09 succeeds; unrepaired stocks (AES: no Yahoo data; 22
+  inactive) get the repair window on every run, their outcomes are withheld
+  (`unavailable_price_unrepaired`) and an active one's call is Unscored. The `price_repairs`
+  marker now only means "the run happened". (2) `archive_state`: a call is recorded only by
+  this generation's row re-hashed from its fields + artifact + receipt published_at, or an
+  identical call published EARLIER; a mismatch makes archive exit 3 (nothing written) and
+  check-live refuse. Revalidated: 480 repaired stocks identical to Dec 3; AES Normal →
+  Unscored. Tests 814 pass + the 2 known DOC failures. Next (Michael): review, commit, merge
+  master into rebuild, run the repair on the droplet per REPORT §9.
+
+## Earlier — 2026-12-03 (second task)
 
 - **2026-12-03 (second task of the day), two more safeguards, UNCOMMITTED on
   methodology-rebuild** (on top of the 2026-12-03 fixes below; nothing merged, pushed,

@@ -23,7 +23,13 @@ What it holds
   final daily row (price context such as IV as of the latest data) and carrying no
   outcome;
 * the verified announcement timing and the corrected, timestamp-anchored outcomes
-  (feature_engineering/announcement_timing.py), which are Model B's only input.
+  (feature_engineering/announcement_timing.py), which are Model B's only input;
+* `price_repair_status` (production frame only): whether the stock's stored prices have
+  had the one-time legacy repair (ingestion/fetch_prices). For a stock that has NOT, the
+  outcomes its unverified prices would produce are withheld with status
+  UNREPAIRED_STATUS (`withhold_unrepaired_outcomes`) — and, if it is active, all of them,
+  so its upcoming call is Unscored by Model B's own rule (fewer than 8 usable priors),
+  never scored from a history it cannot verify, never dropped, never Normal.
 
 The daily frame is never modified and nothing here is merged back into it.
 """
@@ -33,8 +39,10 @@ import pandas as pd
 from config import EXTREME_EARNINGS_REACTION_THRESHOLD
 from feature_engineering.announcement_timing import (
     ANCHORED_OUTCOME_COLS,
+    ANCHORED_REACTION_WINDOWS,
     TARGET_AVAILABLE,
     classify_announce_window,
+    market_session_grid,
     resolve_event_anchors,
     resolution_summary,
 )
@@ -77,6 +85,70 @@ def load_pipeline_announcement_timing() -> pd.DataFrame:
         con.close()
     print(f"  announcement timing: {len(timing)} observed timestamps from the earnings table")
     return timing
+
+
+# An anchored outcome withheld because the stock's prices have not had the one-time
+# legacy repair (a value of reaction_{k}d_anchored_status).
+UNREPAIRED_STATUS = "unavailable_price_unrepaired"
+
+
+def load_pipeline_unrepaired_stocks() -> set[str]:
+    """Stocks whose stored prices have not had the one-time legacy repair
+    (utilities.db_utilities.stocks_requiring_repair), read from the production DuckDB."""
+    import duckdb
+    from config import DB_PATH
+    from utilities.db_utilities import stocks_requiring_repair
+
+    con = duckdb.connect(DB_PATH, read_only=True)
+    try:
+        unrepaired = stocks_requiring_repair(con)
+    finally:
+        con.close()
+    if unrepaired:
+        print(f"  WARNING: {len(unrepaired)} stock(s) without the one-time price repair — "
+              f"their unverified outcomes are withheld, and an active one's call is Unscored: "
+              f"{', '.join(sorted(unrepaired)[:30])}{' …' if len(unrepaired) > 30 else ''}")
+    return unrepaired
+
+
+def withhold_unrepaired_outcomes(events: pd.DataFrame, daily_df: pd.DataFrame,
+                                 unrepaired, active=None) -> pd.DataFrame:
+    """Withhold the corrected outcomes an unrepaired stock's prices would produce.
+
+    * Active (it gets an upcoming call): EVERY completed outcome, so Model B counts no
+      usable prior and the call is Unscored — the same path as any stock without enough
+      verified history.
+    * Not active: only the horizons whose anchor or endpoint session is after
+      LEGACY_LAST_AV_SESSION. Older ones use Alpha Vantage rows alone, which the legacy
+      damage never touched (and a repair would rescale by one factor, leaving returns as
+      they are).
+    Only available outcomes change: value -> NaN, status -> UNREPAIRED_STATUS. Every row
+    gets `price_repair_status` ("repaired" / "unrepaired")."""
+    from utilities.db_utilities import LEGACY_LAST_AV_SESSION
+    events = events.copy()
+    unrepaired = set(unrepaired)
+    bad = events["stock"].isin(unrepaired).to_numpy()
+    events["price_repair_status"] = np.where(bad, "unrepaired", "repaired")
+    if not bad.any():
+        return events
+    whole = bad & (events["stock"].isin(set(active)) if active is not None
+                   else pd.Series(True, index=events.index)).to_numpy()
+    grid = market_session_grid(daily_df)
+    anchor = pd.to_datetime(events["anchor_date"]).to_numpy(dtype="datetime64[ns]")
+    idx = np.searchsorted(grid, anchor)
+    legacy_end = np.datetime64(LEGACY_LAST_AV_SESSION)
+    for k in ANCHORED_REACTION_WINDOWS:
+        value, status = f"reaction_{k}d_anchored", f"reaction_{k}d_anchored_status"
+        end_i = idx + k
+        end = np.where(end_i < len(grid), grid[np.minimum(end_i, len(grid) - 1)],
+                       np.datetime64("NaT"))
+        after = np.isnat(end) | (end > legacy_end) | np.isnat(anchor) | (anchor > legacy_end)
+        hit = bad & events[status].eq(TARGET_AVAILABLE).to_numpy() & (whole | after)
+        events.loc[hit, value] = np.nan
+        events.loc[hit, status] = UNREPAIRED_STATUS
+        if k == 3:
+            events.loc[hit, "abs_reaction_3d_anchored"] = np.nan
+    return events
 
 
 def load_pipeline_active_stocks() -> set[str]:
@@ -215,7 +287,7 @@ def attach_iv_context_status(events: pd.DataFrame) -> pd.DataFrame:
 
 def build_event_frame(daily_df: pd.DataFrame,
                       timing_df: pd.DataFrame | None = None,
-                      active_stocks=None) -> pd.DataFrame:
+                      active_stocks=None, unrepaired_stocks=None) -> pd.DataFrame:
     """One row per (stock, earnings event): every completed event, plus one pending row
     per eligible stock.
 
@@ -233,6 +305,10 @@ def build_event_frame(daily_df: pd.DataFrame,
     `announce_window`, `anchor_date`, `anchor_status` and the corrected
     `reaction_*_anchored` outcomes that Model B reads. A pending event does not need a
     timestamp of its own to be scored.
+
+    `unrepaired_stocks` (the pipeline passes `load_pipeline_unrepaired_stocks()`): stocks
+    whose stored prices have not had the one-time legacy repair; their unverified outcomes
+    are withheld (`withhold_unrepaired_outcomes`). `None` withholds nothing.
     """
     completed = _completed_event_rows(daily_df)
     completed["is_pending"] = False
@@ -283,6 +359,8 @@ def build_event_frame(daily_df: pd.DataFrame,
     events = attach_announcement_timing(events, timing_df)
     events = pd.concat([events, resolve_event_anchors(events, daily_df)], axis=1)
     events = attach_iv_context_status(events)
+    if unrepaired_stocks is not None:
+        events = withhold_unrepaired_outcomes(events, daily_df, unrepaired_stocks, active_stocks)
 
     # The validation target as a flag: 1/0 where the corrected 3-session outcome is
     # available, NaN everywhere else (pending, unresolved) — never 0 for "unknown".
@@ -297,7 +375,8 @@ def build_pipeline_event_frame(daily_df: pd.DataFrame) -> pd.DataFrame:
     """The production event frame: the DB's verified timing and active universe."""
     print("--------------------\nEvent frame...")
     events = build_event_frame(daily_df, load_pipeline_announcement_timing(),
-                               active_stocks=load_pipeline_active_stocks())
+                               active_stocks=load_pipeline_active_stocks(),
+                               unrepaired_stocks=load_pipeline_unrepaired_stocks())
     n_pending = int(events["is_pending"].sum())
     print(f"Event frame: {len(events)} events "
           f"({len(events) - n_pending} completed, {n_pending} pending)")

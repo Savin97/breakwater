@@ -18,9 +18,13 @@ calls file, the timezone-aware publication time from the receipt, and the model 
 the ARTIFACT says produced it (not whatever config the archiver happens to run).
 
 History is never rewritten:
-  * the same generation archived again (a retry) adds nothing;
-  * a later generation whose call for an event is identical to the latest one already
-    archived adds nothing — the earlier publication of that call stands;
+  * the same generation archived again (a retry) adds nothing — after its existing rows are
+    checked field by field (content re-hashed, artifact, published_at); a row that differs
+    is refused with the differences named, never overwritten (`archive_state`);
+  * a later generation whose call for an event is identical to the latest one archived
+    BEFORE it (published strictly earlier, with generation and artifact provenance) adds
+    nothing — the earlier publication of that call stands. A call archived from a LATER
+    publication never stands in for an earlier one;
   * a later generation that CHANGES an event's call appends a new revision. The original
     stays exactly as published, even when both happen on the same day, so the track
     record (utilities/db_utilities.read_track_record) can take the earliest eligible one.
@@ -175,31 +179,125 @@ def published_rows(calls: pd.DataFrame, publication: Publication,
     return snap, start, window_end
 
 
-def unrecorded_calls(publication: Publication, db_path) -> list[str]:
-    """Stocks whose call in this publication the archive at `db_path` does not hold — as
-    this generation's row, or as an identical call published before it (which the writer
-    deliberately does not duplicate). Empty = fully recorded. Read-only."""
+class ArchiveMismatch(PublicationRefused):
+    """The archive holds a row for this publication that does not match what it published
+    (or a stored call hash that disagrees with the stored call). Nothing is written or
+    overwritten: the row is the evidence."""
+
+
+_ROW_COLS = (*CALL_FIELDS, "call_sha256", "generation_id", "artifact_sha256", "published_at",
+             "revision")
+
+
+def _rows(con, sql, params) -> list[dict]:
+    cur = con.execute(sql, params)
+    names = [d[0] for d in cur.description]
+    return [dict(zip(names, r)) for r in cur.fetchall()]
+
+
+def _content_problems(row: dict, expected: dict) -> list[str]:
+    """How a stored row's call differs from the expected one: field by field (with the
+    canonical formatting of call_sha256), and its stored hash against both."""
+    out = [f"{f}: archived {_fmt(row[f])!r}, published {_fmt(expected[f])!r}"
+           for f in CALL_FIELDS if _fmt(row[f]) != _fmt(expected[f])]
+    if row["call_sha256"] != call_sha256(row):
+        out.append("its stored call_sha256 does not hash its own stored fields")
+    if row["call_sha256"] != expected["call_sha256"]:
+        out.append("its stored call_sha256 is not the published call's")
+    return out
+
+
+def _same_instant(a, b) -> bool:
+    if a is None or b is None:
+        return False
+    a, b = pd.Timestamp(a), pd.Timestamp(b)
+    if a.tzinfo is None or b.tzinfo is None:
+        return False
+    return a.tz_convert("UTC") == b.tz_convert("UTC")
+
+
+def archive_state(con, expected: dict, publication: Publication) -> tuple[str, object]:
+    """Where the archive stands on ONE published call (`expected`: a published_rows row).
+
+      ("this_generation", row)  this generation's row, correct in every respect: content
+                                (recomputed from its fields), stored hash, artifact,
+                                original published_at
+      ("earlier", row)          no row of its own, and the latest verified call published
+                                STRICTLY BEFORE this publication is identical (the writer
+                                adds nothing for it — the earlier publication stands)
+      ("missing", prior|None)   neither: to be written, as revision prior.revision + 1
+      ("mismatch", [reasons])   this generation's row is wrong, or an earlier row's stored
+                                hash contradicts its own fields — refused, never repaired
+    A later publication of the same call never counts (it cannot show this one was
+    recorded); legacy rows without published_at, generation and artifact never count.
+    """
+    key = [expected["stock"], expected["earnings_date"]]
+    cols = ", ".join(_ROW_COLS)
+    own = _rows(con, f"SELECT {cols} FROM predictions WHERE stock = ? AND earnings_date = ? "
+                     "AND generation_id = ?", key + [publication.generation_id])
+    if len(own) > 1:
+        return "mismatch", [f"{len(own)} rows for this generation"]
+    if own:
+        row = own[0]
+        why = _content_problems(row, expected)
+        if row["artifact_sha256"] != publication.artifact_sha256:
+            why.append(f"artifact_sha256 {row['artifact_sha256']!r} is not the generation's")
+        if not _same_instant(row["published_at"], publication.published_at):
+            why.append(f"published_at {row['published_at']} is not the receipt's "
+                       f"{publication.published_at.isoformat()}")
+        return ("mismatch", why) if why else ("this_generation", row)
+    prior = _rows(con, f"""SELECT {cols} FROM predictions
+        WHERE stock = ? AND earnings_date = ? AND published_at IS NOT NULL
+          AND published_at < ? AND generation_id IS NOT NULL AND artifact_sha256 IS NOT NULL
+          AND COALESCE(void_for_track_record, FALSE) = FALSE
+        ORDER BY published_at DESC, revision DESC LIMIT 1""",
+                  key + [publication.published_at.to_pydatetime()])
+    if not prior:
+        return "missing", None
+    row = prior[0]
+    same_fields = call_sha256(row) == expected["call_sha256"]
+    same_hash = row["call_sha256"] == expected["call_sha256"]
+    if same_fields and same_hash:
+        return "earlier", row
+    if same_fields != same_hash:
+        return "mismatch", [f"the earlier row of generation {row['generation_id']} "
+                            "carries a call_sha256 that does not hash its own fields"]
+    return "missing", row
+
+
+def verify_archive(publication: Publication, db_path) -> dict:
+    """{"missing": [stocks], "mismatched": [(stock, [reasons])]} for this publication's
+    calls against the archive at `db_path` (read-only). Both empty = every published call is
+    recorded correctly (archive_state: "this_generation" or "earlier")."""
     snap, _, _ = published_rows(pd.read_parquet(publication.calls_path), publication)
+    out = {"missing": [], "mismatched": []}
     if snap.empty:
-        return []
+        return out
     if not os.path.exists(str(db_path)):
-        return sorted(snap["stock"])
+        out["missing"] = sorted(snap["stock"])
+        return out
     con = duckdb.connect(str(db_path), read_only=True)
     try:
         if not con.execute("SELECT 1 FROM information_schema.tables "
                            "WHERE table_name = 'predictions'").fetchone():
-            return sorted(snap["stock"])
-        missing = []
+            out["missing"] = sorted(snap["stock"])
+            return out
         for row in snap.to_dict("records"):
-            if not con.execute(
-                    "SELECT 1 FROM predictions WHERE stock = ? AND earnings_date = ? AND "
-                    "(generation_id = ? OR call_sha256 = ?)",
-                    [row["stock"], row["earnings_date"], publication.generation_id,
-                     row["call_sha256"]]).fetchone():
-                missing.append(row["stock"])
-        return sorted(missing)
+            state, detail = archive_state(con, row, publication)
+            if state == "missing":
+                out["missing"].append(row["stock"])
+            elif state == "mismatch":
+                out["mismatched"].append((row["stock"], detail))
     finally:
         con.close()
+    out["missing"].sort()
+    return out
+
+
+def unrecorded_calls(publication: Publication, db_path) -> list[str]:
+    """Stocks whose published call is not correctly recorded (missing or mismatched)."""
+    v = verify_archive(publication, db_path)
+    return sorted(v["missing"] + [s for s, _ in v["mismatched"]])
 
 
 def archive_calls(calls: pd.DataFrame, db_path: str, publication: Publication,
@@ -220,19 +318,27 @@ def archive_calls(calls: pd.DataFrame, db_path: str, publication: Publication,
         create_predictions_table_if_not_exists(con)
         con.execute("BEGIN")
         for row in snap.to_dict("records"):
-            key = [row["stock"], row["earnings_date"]]
-            if con.execute("SELECT 1 FROM predictions WHERE stock = ? AND earnings_date = ? "
-                           "AND generation_id = ?", key + [row["generation_id"]]).fetchone():
-                counts["retried"] += 1                       # same generation again
+            state, detail = archive_state(con, row, publication)
+            if state == "mismatch":
+                raise ArchiveMismatch(
+                    f"REFUSING TO ARCHIVE generation {publication.generation_id}: the archive's "
+                    f"row for {row['stock']} {row['earnings_date']} does not match the "
+                    f"published call — {'; '.join(detail)}. Nothing was written and nothing "
+                    "was overwritten; the existing row is the evidence. Investigate it "
+                    "before archiving anything else.")
+            if state == "this_generation":
+                counts["retried"] += 1                       # same generation again, intact
                 continue
-            latest = con.execute("""
-                SELECT call_sha256, COALESCE(revision, 0) FROM predictions
-                WHERE stock = ? AND earnings_date = ? AND published_at IS NOT NULL
-                ORDER BY published_at DESC, revision DESC LIMIT 1""", key).fetchone()
-            if latest and latest[0] == row["call_sha256"]:
+            if state == "earlier":
                 counts["unchanged"] += 1                     # the earlier publication stands
                 continue
-            row["revision"] = (latest[1] if latest else 0) + 1
+            # Next revision number for this event (in publication order this is the
+            # previous publication's + 1; a generation archived out of order still gets
+            # a number of its own).
+            row["revision"] = con.execute(
+                "SELECT COALESCE(MAX(revision), 0) + 1 FROM predictions WHERE stock = ? "
+                "AND earnings_date = ? AND published_at IS NOT NULL",
+                [row["stock"], row["earnings_date"]]).fetchone()[0]
             cols = list(row)
             con.execute(f"INSERT INTO predictions ({', '.join(cols)}) VALUES "
                         f"({', '.join('?' for _ in cols)})", [row[c] for c in cols])
@@ -294,8 +400,12 @@ def main(argv=None) -> int:
         return 3
     print(f"Archive mode: {mode} ({db_path}); reporting window "
           f"{window[0].date()}..{window[1].date()}")
-    counts = archive_calls(pd.read_parquet(publication.calls_path), db_path, publication,
-                           weeks=a.weeks, current_week=a.current_week)
+    try:
+        counts = archive_calls(pd.read_parquet(publication.calls_path), db_path, publication,
+                               weeks=a.weeks, current_week=a.current_week)
+    except ArchiveMismatch as e:
+        print(f"\n{e}\n", file=sys.stderr)
+        return 3
     if mode == "published":
         mark_archived(PUBLICATION_ROOT / publication.generation_id,
                       {**counts, **recovery, "published_at": publication.published_at.isoformat(),
