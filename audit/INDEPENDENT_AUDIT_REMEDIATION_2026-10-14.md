@@ -123,3 +123,86 @@ active-only ingestion does not fetch. Not material; listed as open.
 2. Deploy dashboard code and the first generation together (the workflow refuses unless the
    droplet runs the same commit) and restart the dashboard process after pulling; remove or
    disable old landing-page track-record files.
+
+## 8. Repair revalidated with the completed-session rule (2026-12-03)
+
+The intraday-close defect (Monday runs during market hours stored the latest trade as the
+close: 2026-10-26, 11-16, 11-23) is now prevented at ingestion: requests end at the last NYSE
+session whose scheduled close + 2 h has passed, and provider rows are validated before they
+are written or used for the basis factor (CLAUDE.md, *Only completed sessions are stored*).
+
+The `since="2026-02-11"` repair was rerun with that code on disposable copies of the local DB
+(`460ec972…`, prices to 2026-11-27 — the same file as the 2026-11-29 reassessment). Live
+yfinance fetch on 2026-12-03 at 14:15 ET (market open; stored through 2026-12-02, nothing
+for 12-03), plus an offline replay of the same downloads capped at 2026-11-27 so that the
+comparison with the unrepaired copy isolates the repair. Artifacts in the gitignored
+`output/fixes_2026_12_03/repair/`.
+
+| check | result (capped copy unless stated) |
+|---|---|
+| reconciled / basis changes | 480 active stocks / 398 (16 > 5%: DD, BKNG ×0.0397, KLAC, SNDK, CVNA ×0.2, CRWD, APH, MNST ×0.5, FDX, …) |
+| not repaired | 22 inactive tickers (not fetched) + **AES** (active; yfinance returns no data for it on 2026-12-03, "possibly delisted") |
+| 2026-05-19..21 | 3 → 480 stocks per session; rows +1,433 |
+| before 2026-02-11 | 2,844,472 rows; one factor per stock (spread ≤ 4.4e-16); daily returns change ≤ 8.9e-16 |
+| window rows vs provider | identical; no duplicate (stock, date) |
+| mid-session closes | stocks whose daily return is off the provider's by > 0.5%: 164 / 142 / 116 on 10-26 / 11-16 / 11-23 (and 168 / 138 / 114 the next day) → 0 |
+| idempotence | replay: 0 rows changed; live rerun: 0 basis changes, row count unchanged, max relative change 3.6e-7 (download noise, below the 1e-6 tolerance) |
+| outcomes | 19 newly available (7 ≥ 8%), 0 lost; 1,168 change (all 2026), 97 by > 0.1 pp, 19 by > 1 pp; pre-2026 ≤ 2.2e-16 |
+| known artifacts | BKNG 2026-02-18 −96.4% → −9.3%; CVNA 2026-02-18 −82.0% → −10.1%; MNST 2026-08-06 −51.6% → −3.3% |
+| ≥ 8% label flips | MNST (→ no), ADI 11-24, BX 10-22, META 10-21 (→ yes); DOW 2026-07-23 is exactly −8.00% and lands either side between two downloads |
+| tiers | BKNG 2026-04-28, 08-04, 11-03 and pending 2027-02-24 High Alert → Elevated (92.2 → 84.1 pending); MNST 2026-11-05 and pending 2027-02-25 Elevated → Normal (86.8 → 79.9); no other change |
+| live 2014–2025 reference sample | same 20,538 identities, signals ≤ 1.1e-16; `model_b_reference.json`, pinned snapshot untouched, `--check` MATCHES |
+| vs the 2026-11-29 repaired copy | 0 outcomes differ by > 0.1 pp (max 2.8e-7), 0 tier differences; 3 rows / 1 basis change fewer (AES) |
+
+**Order matters.** The factor is taken on the first date the stored history and the
+download share. A routine run (no `since=`) on a DB that still holds mid-session closes,
+whose window happens to start on one (simulated: window from 2026-10-26), takes the factor
+from the contaminated row and makes the Oct 23 → Oct 26 return permanently wrong: 164
+stocks off by > 0.5%, up to 4.0% (DASH). The repair first, then the same routine run: 0.
+So the one-time repair must precede the first reconciling run on the production DB.
+
+## 9. Basis factor from evidence, not one row; repair from 2026-02-09 (2026-12-03, later)
+
+**The defect.** `reconcile_stock_prices` rescaled every stored row before the fetched window
+by fresh/stored on the earliest common date. One wrong stored row there is multiplied into
+the whole older history. Reproduced on a disposable copy of the 2026-11-29 DB with the
+2026-12-03 code (routine run at 2026-12-10 19:00 NY, 45-day window from the mid-session
+Monday 2026-10-26, offline replay of one live download taken 2026-12-03):
+
+| run on the unrepaired copy | Monday rows still off Yahoo > 0.05% | Oct 23→26 return off > 0.5% | max error | recorded / blocked |
+|---|---|---|---|---|
+| 2026-12-03 code | 0 (error moved into history) | 164 | 4.0% (DASH) | nothing; stage 2 builds on it |
+| new code | 447 (unchanged) | 164 (unchanged) | — | `PriceRepairRequired`, nothing fetched or written |
+| new code, repair marker inserted by hand | 429 | 164 | — | 438 stocks refused and left unchanged, 42 accepted (all within 0.05%); stage 2 refuses |
+| repair (since 2026-02-09) first, then the routine run | 0 | 0 | 0 | nothing open |
+
+**The rule.** The first 3 common sessions must agree on the factor within 5e-4. Measured
+spreads of the first three ratios over all 480 active stocks:
+
+| window start | > 1e-5 | > 1e-4 | max | what the three sessions are |
+|---|---|---|---|---|
+| 2026-10-20, 2026-10-27 | 0 | 0 | 1.0e-7 | yfinance rows, one basis (download noise) |
+| 2026-10-26 | 478 | 475 | 4.3e-2 | the mid-session Monday + two good rows |
+| 2026-02-09 | 8 | 3 | 2.2e-4 | Alpha Vantage rows (AV vs Yahoo dividend adjustment) |
+| 2026-02-11 | 26 | 17 | 1.1e-2 | 1 AV row + 2 old yfinance appends on another basis |
+
+Hence the repair now starts on **2026-02-09**: with Feb 11 the second and third evidence
+rows sit on the other side of the AV/yfinance seam the repair exists to remove.
+
+**Repair revalidated from Feb 9** (`output/fixes_2026_12_03b/repair/`; same download,
+replayed with today=2026-11-27 and 2026-12-02): 480 reconciled, 0 refused, 397 basis
+changes, AES (no Yahoo data) not reconciled; rows 2,943,774 / 2,945,214 — identical to
+§8; no duplicates; May 19–21 480/480/480; pre-Feb-9 rows one factor per stock (spread
+4.4e-16); rerun: 0 basis changes, 0 rows changed; the ordinary run afterwards is allowed
+and changes nothing; `verify_repaired_db.py`: all hard checks pass. Against the §8 repair
+(Feb 11), same horizon: 0 outcomes differ by > 1e-9 except 332 by ≤ 2.6e-7 (download
+noise), 0 label flips, 0 tier changes; daily returns differ on 9 rows (Feb 10/11 of the 8
+stocks above), max 2.3e-4. Against the unrepaired baseline the changes are §8's: 19
+outcomes become measurable, ADI/BX/META → ≥ 8%, MNST → < 8%, BKNG High Alert → Elevated,
+MNST Elevated → Normal (pending calls included). BKNG/CVNA 2026-02-18 −96.4%/−82.0% →
+−9.3%/−10.1%, MNST 2026-08-06 −51.6% → −3.3%.
+
+*Correction to §8:* "permanently" holds for routine runs, whose windows never reach back to
+the seam again. A later `since=` repair recomputes the factor from earlier rows and would
+undo it — but with the old rule nothing recorded the error, so nothing would have prompted
+one. The new rule refuses and records it instead.

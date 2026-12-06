@@ -8,13 +8,24 @@ A generation is the set of files ONE publication makes public, frozen when it is
         streamlit_df.parquet   past corrected reactions (no score)
         reports/<T>_report.pdf the PDF reports the digest attaches
         manifest.json          generation id, created_at (UTC), git commit, the ARTIFACT's
-                               model_version, the percentile reference checksum, and the
-                               SHA-256 + row count of every file
+                               model_version, the percentile reference checksum, the
+                               REPORTING WINDOW (below) and the SHA-256 + row count of
+                               every file
         receipt.json           written only after the generation was activated on the
                                server AND the served pointer and file hash were read back
-                               and matched: published_at (UTC, timezone-aware)
+                               and matched: published_at (UTC, timezone-aware) and the
+                               SHA-256 of manifest.json, so the manifest (and the window in
+                               it) cannot change after publication without being refused
         archived.json          written by publishing/archive_calls after the canonical
                                archive recorded this generation
+
+The reporting window is chosen ONCE, at build: `work_week_window` on the New York calendar
+date of the build (utilities.time_utilities.today_ny) with the build's --weeks /
+--current-week. The archive and the digest both read it from the manifest
+(`resolve_window`) and never recompute it from the day they happen to run, so a Monday
+publication archived or mailed on Tuesday — or from a host whose local date is already
+Tuesday — still covers Monday's week. A generation without a frozen window (built before
+this rule) is refused by both, never given today's window.
 
 On the server (scripts/full_workflow.sh) a generation is uploaded into
 `output/generations/<generation_id>/` — invisible — and then made live by replacing the
@@ -31,15 +42,27 @@ every archived call carries the generation, the artifact hash and the publicatio
 `check-live` closes the one gap the receipt cannot: a generation that went live but whose
 run died before its receipt or archive. Replacing it would leave calls customers saw out of
 the record, and the next generation would be archived as the first public call. So the
-workflow refuses to activate a new generation until the live one is receipted AND
-archived, and prints how to finish it (its receipt time is the read-back time — never
-earlier than the moment it was visible).
+workflow refuses to activate a new generation unless the live one is PROVEN recorded
+(2026-12-03): its directory is here, every file matches its manifest, its receipt is valid
+and bound to that manifest, archived.json names it and its artifact, and the canonical
+archive holds every call it published (`live_problem`). Anything missing, unreadable or
+inconsistent refuses — a generation that is not here is not "built elsewhere, fine"; a
+pointer the workflow could not read is not "first deployment" (only `check-live --none`,
+passed when the server confirmed it has no pointer, is). The refusal prints how to finish
+the SAME generation from its original files: restore the directory from the server's copy
+(the workflow uploads receipt.json and archived.json there too), write a late receipt only
+if no valid one exists (`receipt --recovery`: published_at is the confirmation time, never
+earlier — a recovered receipt is never mailed), then archive. Archiving a verified
+generation has no age limit (publishing/archive_calls keeps the receipt's published_at), so
+the block can always be cleared from the original artifacts; only the DIGEST refuses a
+generation older than 24 h, because mailing it would present old calls as new.
 """
 from __future__ import annotations
 
 import argparse
 import hashlib
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -50,6 +73,8 @@ from pathlib import Path
 import pandas as pd
 
 import config
+from utilities.data_utilities import work_week_window
+from utilities.time_utilities import today_ny
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 PUBLICATION_ROOT = REPO_ROOT / "output" / "publication"
@@ -61,6 +86,10 @@ MANIFEST = "manifest.json"
 RECEIPT = "receipt.json"
 ARCHIVED = "archived.json"
 POINTER = "CURRENT_GENERATION"           # on the server, under output/
+GENERATION_ID = re.compile(r"\d{8}T\d{6}Z-[0-9a-f]{10}")   # build_generation's ids
+# Where scripts/full_workflow.sh puts generations; used only to print recovery commands.
+SERVER = "root@harbor-markets.com"
+SERVER_GENERATIONS = "/var/www/breakwater/output/generations"
 # Bumped when the dashboard needs different files or columns; the dashboard refuses a
 # generation whose schema it does not know instead of rendering it wrongly.
 DASHBOARD_SCHEMA = 1
@@ -73,13 +102,82 @@ class GenerationError(RuntimeError):
 @dataclass(frozen=True)
 class Publication:
     """One publication, as the archive needs it. `verified` is True only when it came from
-    a receipt that matched the served generation (load_publication)."""
+    a receipt that matched the served generation (load_publication), and then `window` is
+    the reporting window frozen in its manifest. Unverified (scratch) publications may
+    carry window=None; the archive then derives one from published_at."""
     generation_id: str
     published_at: pd.Timestamp          # timezone-aware
     artifact_sha256: str                # SHA-256 of the published calls file
     model_version: str                  # read from the artifact, not from config
     calls_path: Path
     verified: bool
+    window: dict | None = None          # manifest["reporting_window"]
+    # True when the receipt was written after the fact (`receipt --recovery`): published_at
+    # is then the time the read-back confirmed it live, LATER than it really went public.
+    # Archived as a recovery; never mailed.
+    recovered_receipt: bool = False
+
+
+def make_reporting_window(decided_on, weeks: int = 1, current_week: bool = False) -> dict:
+    """The reporting window a publication decided on `decided_on` (a New York date),
+    through the one work-week rule (work_week_window)."""
+    decided_on = pd.Timestamp(decided_on).normalize()
+    start, end = work_week_window(today=decided_on, weeks=weeks, current_week=current_week)
+    return {"start": str(start.date()), "end": str(end.date()), "weeks": int(weeks),
+            "current_week": bool(current_week), "decided_on_ny": str(decided_on.date()),
+            "rule": "utilities.data_utilities.work_week_window"}
+
+
+def window_bounds(window: dict) -> tuple[pd.Timestamp, pd.Timestamp]:
+    return pd.Timestamp(window["start"]), pd.Timestamp(window["end"])
+
+
+def check_reporting_window(manifest: dict) -> dict:
+    """The manifest's frozen window, after checking it is present and is exactly what the
+    work-week rule gives for its own decision date and options. Never inferred."""
+    w = manifest.get("reporting_window")
+    if not w:
+        raise GenerationError(
+            f"{manifest.get('generation_id')}: the manifest has no reporting window (built "
+            "before windows were frozen). Its original week cannot be recovered from today's "
+            "date, so it is neither archived nor mailed.")
+    try:
+        want = make_reporting_window(w["decided_on_ny"], w["weeks"], w["current_week"])
+    except (KeyError, TypeError, ValueError) as e:
+        raise GenerationError(f"{manifest.get('generation_id')}: malformed reporting window {w}") from e
+    if {k: w.get(k) for k in want} != want:
+        raise GenerationError(f"{manifest.get('generation_id')}: reporting window {w} is not "
+                              f"what the work-week rule gives ({want})")
+    return w
+
+
+def resolve_window(publication: "Publication", weeks: int | None = None,
+                   current_week: bool | None = None) -> tuple[pd.Timestamp, pd.Timestamp]:
+    """(start, end) a consumer (archive, digest) must use for `publication`.
+
+    A frozen window is returned as is. Options given again on a retry (--weeks,
+    --current-week) are re-read against the publication's OWN decision date, and refused
+    if they would select a different window — a retry never silently changes the week.
+    Without a frozen window (unverified scratch publications only) the window is derived
+    from the New York date of published_at."""
+    if publication.window is None:
+        if publication.verified:
+            raise GenerationError(f"{publication.generation_id}: verified publication without a window")
+        w = make_reporting_window(today_ny(pd.Timestamp(publication.published_at).to_pydatetime()),
+                                  weeks or 1, bool(current_week))
+        return window_bounds(w)
+    w = publication.window
+    if weeks is not None or current_week is not None:
+        asked = make_reporting_window(
+            w["decided_on_ny"], w["weeks"] if weeks is None else weeks,
+            w["current_week"] if current_week is None else current_week)
+        if (asked["start"], asked["end"]) != (w["start"], w["end"]):
+            raise GenerationError(
+                f"generation {publication.generation_id} was published for "
+                f"{w['start']}..{w['end']} (decided {w['decided_on_ny']}, weeks={w['weeks']}, "
+                f"current_week={w['current_week']}); the options given now would select "
+                f"{asked['start']}..{asked['end']}. A frozen window is never changed on a retry.")
+    return window_bounds(w)
 
 
 def sha256_file(path) -> str:
@@ -108,15 +206,19 @@ def _git_commit() -> str:
 
 
 def build_generation(src_dir=REPO_ROOT / "output", root=PUBLICATION_ROOT, now=None,
-                     reports_dir=None) -> dict:
+                     reports_dir=None, weeks: int = 1, current_week: bool = False) -> dict:
     """Freeze the current output files — and the run's PDF reports, which the digest
-    attaches — into a new generation; return its manifest."""
+    attaches — into a new generation; return its manifest. The reporting window is decided
+    here, once, from the New York date of `now` (see the module docstring)."""
     src_dir, root = Path(src_dir), Path(root)
     if reports_dir is None:
         from utilities.output_utilities import latest_run_output_dir
         reports_dir = Path(latest_run_output_dir()) / "reports"
     reports_dir = Path(reports_dir)
     now = now or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        raise GenerationError("build time must be timezone-aware")
+    window = make_reporting_window(today_ny(now), weeks, current_week)
     for name in FILES:
         if not (src_dir / name).exists():
             raise GenerationError(f"{src_dir / name} not found — run the pipeline first")
@@ -150,6 +252,7 @@ def build_generation(src_dir=REPO_ROOT / "output", root=PUBLICATION_ROOT, now=No
         "model_version": version,
         "reference_sha256": reference["sha256"],
         "dashboard_schema": DASHBOARD_SCHEMA,
+        "reporting_window": window,
         "files": files,
     }
     (gen_dir / MANIFEST).write_text(json.dumps(manifest, indent=1) + "\n")
@@ -170,10 +273,19 @@ def verify_generation(gen_dir) -> dict:
     return manifest
 
 
-def write_receipt(gen_dir, served_pointer: str, served_sha256: str, now=None) -> dict:
+def write_receipt(gen_dir, served_pointer: str, served_sha256: str, now=None,
+                  recovery: bool = False, served_manifest_sha256: str | None = None) -> dict:
     """Record that this generation is live — only if the server's pointer names it and the
     file it serves is byte-identical to the manifest. A retry for the same generation
-    returns the existing receipt unchanged (the first publication time stands)."""
+    returns the existing receipt unchanged (the first publication time stands); an existing
+    receipt that does not verify is refused, never silently kept or replaced.
+
+    `recovery=True` is for a generation found live WITHOUT a valid receipt (check-live):
+    the server's manifest hash must match too (the local copy is the one the server holds),
+    a valid existing receipt is still returned unchanged, an invalid one is moved aside to
+    receipt.rejected-<time>.json (kept as evidence), and the new receipt says `recovered`:
+    its published_at is NOW, when the read-back confirmed it live — never earlier, because
+    the time it really went live was not recorded."""
     gen_dir = Path(gen_dir)
     manifest = verify_generation(gen_dir)
     gen_id = manifest["generation_id"]
@@ -181,13 +293,59 @@ def write_receipt(gen_dir, served_pointer: str, served_sha256: str, now=None) ->
         raise GenerationError(f"server serves generation {served_pointer.strip()!r}, not {gen_id}")
     if served_sha256.strip() != manifest["files"][CALLS_FILE]["sha256"]:
         raise GenerationError("the served calls file differs from the generation's")
+    if recovery and (served_manifest_sha256 or "").strip() != sha256_file(gen_dir / MANIFEST):
+        raise GenerationError("the local manifest is not the one the server holds — restore "
+                              "the generation from the server's copy first")
+    now = now or datetime.now(timezone.utc)
     if (gen_dir / RECEIPT).exists():
-        return json.loads((gen_dir / RECEIPT).read_text())
+        try:
+            return check_receipt(gen_dir, manifest)
+        except GenerationError as e:
+            if not recovery:
+                raise GenerationError(f"{e} — refusing to keep or overwrite it (see "
+                                      "`check-live` for the recovery steps)") from e
+            (gen_dir / RECEIPT).rename(
+                gen_dir / f"receipt.rejected-{now.strftime('%Y%m%dT%H%M%S%fZ')}.json")
     receipt = {"generation_id": gen_id,
-               "published_at": (now or datetime.now(timezone.utc)).isoformat(),
+               "published_at": now.isoformat(),
                "served_pointer": served_pointer.strip(),
-               "served_calls_sha256": served_sha256.strip()}
+               "served_calls_sha256": served_sha256.strip(),
+               "manifest_sha256": sha256_file(gen_dir / MANIFEST)}
+    if recovery:
+        receipt["recovered"] = True
+        receipt["note"] = ("written after the fact: published_at is when the read-back "
+                           "confirmed this generation live; it went live earlier, at a "
+                           "time no receipt recorded")
     (gen_dir / RECEIPT).write_text(json.dumps(receipt, indent=1) + "\n")
+    return receipt
+
+
+def check_receipt(gen_dir, manifest: dict) -> dict:
+    """The generation's receipt, after checking it is readable, names this generation and
+    its served calls file, is bound to this exact manifest, and has a timezone-aware
+    published_at. Raises GenerationError otherwise."""
+    gen_dir = Path(gen_dir)
+    if not (gen_dir / RECEIPT).exists():
+        raise GenerationError(f"{gen_dir.name} has no receipt — it was never verified as served")
+    try:
+        receipt = json.loads((gen_dir / RECEIPT).read_text())
+    except (OSError, ValueError) as e:
+        raise GenerationError(f"{gen_dir.name}: receipt is unreadable") from e
+    if not isinstance(receipt, dict):
+        raise GenerationError(f"{gen_dir.name}: receipt is malformed")
+    if (receipt.get("generation_id") != manifest["generation_id"]
+            or receipt.get("served_calls_sha256") != manifest["files"][CALLS_FILE]["sha256"]):
+        raise GenerationError(f"{gen_dir.name}: receipt does not match the manifest")
+    if receipt.get("manifest_sha256") != sha256_file(gen_dir / MANIFEST):
+        raise GenerationError(f"{gen_dir.name}: the manifest is not the one the receipt "
+                              "confirmed (changed after publication, or a receipt from "
+                              "before manifests were bound)")
+    try:
+        published_at = pd.Timestamp(receipt["published_at"])
+    except (KeyError, TypeError, ValueError) as e:
+        raise GenerationError(f"{gen_dir.name}: receipt has no valid published_at") from e
+    if published_at.tzinfo is None:
+        raise GenerationError(f"{gen_dir.name}: published_at carries no timezone")
     return receipt
 
 
@@ -195,80 +353,160 @@ def load_publication(gen_dir) -> Publication:
     """A verified Publication from a generation's manifest and receipt."""
     gen_dir = Path(gen_dir)
     manifest = verify_generation(gen_dir)
-    if not (gen_dir / RECEIPT).exists():
-        raise GenerationError(f"{gen_dir.name} has no receipt — it was never verified as served")
-    receipt = json.loads((gen_dir / RECEIPT).read_text())
-    if (receipt.get("generation_id") != manifest["generation_id"]
-            or receipt.get("served_calls_sha256") != manifest["files"][CALLS_FILE]["sha256"]):
-        raise GenerationError(f"{gen_dir.name}: receipt does not match the manifest")
+    receipt = check_receipt(gen_dir, manifest)
+    window = check_reporting_window(manifest)
     published_at = pd.Timestamp(receipt["published_at"])
-    if published_at.tzinfo is None:
-        raise GenerationError(f"{gen_dir.name}: published_at carries no timezone")
     calls = pd.read_parquet(gen_dir / CALLS_FILE)
     if artifact_model_version(calls) != manifest["model_version"]:
         raise GenerationError(f"{gen_dir.name}: calls file and manifest disagree on the model")
     return Publication(generation_id=manifest["generation_id"], published_at=published_at,
                        artifact_sha256=manifest["files"][CALLS_FILE]["sha256"],
                        model_version=manifest["model_version"],
-                       calls_path=gen_dir / CALLS_FILE, verified=True)
+                       calls_path=gen_dir / CALLS_FILE, verified=True, window=window,
+                       recovered_receipt=bool(receipt.get("recovered", False)))
 
 
 def mark_archived(gen_dir, counts: dict, now=None) -> None:
-    """Record that the canonical archive holds this generation (publishing/archive_calls)."""
+    """Record that the canonical archive holds this generation (publishing/archive_calls).
+    `counts` carries the artifact hash and any recovery details (archive_calls.main)."""
     (Path(gen_dir) / ARCHIVED).write_text(json.dumps(
-        {**counts, "archived_at": (now or datetime.now(timezone.utc)).isoformat()}, indent=1) + "\n")
+        {**counts, "generation_id": Path(gen_dir).name,
+         "archived_at": (now or datetime.now(timezone.utc)).isoformat()},
+        indent=1, default=str) + "\n")
 
 
-def unfinished(gen_dir) -> str | None:
-    """Why a generation that is (or was) live is not fully recorded yet; None when done."""
+def live_problem(gen_dir, db_path=None) -> str | None:
+    """Why the live generation `gen_dir` is NOT proven recorded; None when it is.
+
+    Proven recorded = the directory exists here, every file matches its manifest, the
+    receipt is valid and bound to that manifest, archived.json names this generation and
+    its artifact, and the prediction archive at `db_path` (default: config's, i.e. the
+    canonical one) holds every call this generation published. Anything else is a reason
+    to refuse replacing it."""
+    from publishing.archive_calls import unrecorded_calls      # imports this module
     gen_dir = Path(gen_dir)
-    if not (gen_dir / RECEIPT).exists():
-        return "it went live but has no receipt (the run stopped before the read-back)"
+    if not gen_dir.is_dir():
+        return (f"its directory {gen_dir} is not on this machine, so nothing proves its "
+                "calls were receipted and archived")
+    try:
+        pub = load_publication(gen_dir)
+    except GenerationError as e:
+        return f"it cannot be verified: {e}"
     if not (gen_dir / ARCHIVED).exists():
-        return "it has a receipt but was never archived"
+        return "it has a valid receipt but no archived.json (never archived)"
+    try:
+        rec = json.loads((gen_dir / ARCHIVED).read_text())
+    except (OSError, ValueError):
+        return "its archived.json is unreadable"
+    if (not isinstance(rec, dict) or rec.get("generation_id") != pub.generation_id
+            or rec.get("artifact_sha256") != pub.artifact_sha256):
+        return "its archived.json does not name this generation and artifact"
+    missing = unrecorded_calls(pub, db_path or config.PREDICTIONS_DB_PATH)
+    if missing:
+        return (f"the prediction archive lacks {len(missing)} of its published call(s) "
+                f"({', '.join(missing[:8])}{' …' if len(missing) > 8 else ''})")
     return None
+
+
+def _recovery_steps(gen: str) -> str:
+    src = f"{SERVER}:{SERVER_GENERATIONS}/{gen}/"
+    lines = [
+        "Its calls were public. Finish recording THIS generation from its original files —",
+        "nothing is rebuilt or rescored:",
+        "  1. If it is missing or damaged here, restore it from the server's copy (every file",
+        "     is checked against the manifest; the server copy carries the original receipt",
+        "     and published_at when the run got that far):",
+        f"       rsync -avz {src} output/publication/{gen}/",
+        "  2. Only if it still has no valid receipt: confirm it is the one served and write a",
+        "     LATE receipt (published_at = now, never earlier; it is archived as a recovery",
+        "     and never mailed; an invalid receipt is kept as receipt.rejected-*.json):",
+        f"       ssh {SERVER} \"cat {SERVER_GENERATIONS}/../{POINTER}; sha256sum "
+        f"{SERVER_GENERATIONS}/{gen}/{CALLS_FILE} {SERVER_GENERATIONS}/{gen}/{MANIFEST}\"",
+        f"       python -m publishing.generation receipt {gen} --recovery --served-pointer {gen} "
+        "--served-sha <calls sha> --served-manifest-sha <manifest sha>",
+        f"  3. python -m publishing.archive_calls --published --generation {gen}"
+        "   # any age, idempotent, keeps published_at",
+        f"  4. python -m publishing.generation check-live {gen}   # must report it recorded",
+        f"  5. rsync -avz output/publication/{gen}/{RECEIPT} output/publication/{gen}/{ARCHIVED} {src}",
+        "  then rerun scripts/full_workflow.sh. Its digest only within 24 h of a receipt written",
+        f"  at publication: python -m cron.cron_weekly_digest --generation {gen}",
+        "If neither this machine nor the server holds a copy that verifies, STOP: the calls",
+        "cannot be recorded from their original artifacts, and rebuilding them would record",
+        "different calls. Replacing it is then a manual decision, outside this tool.",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def check_live(generation: str | None, none_live: bool = False, root=None, db_path=None) -> int:
+    """Exit status for `check-live`: 0 only when there is no live generation (the server
+    confirmed it: none_live) or the live one is proven recorded (`live_problem`); 5
+    otherwise, with the recovery steps."""
+    root = Path(root or PUBLICATION_ROOT)
+    gen = (generation or "").strip()
+    if none_live:
+        if gen:
+            print("REFUSING: --none and a live generation id together.", file=sys.stderr)
+            return 5
+        print("The server has no live generation pointer: first generation.")
+        return 0
+    if not gen:
+        print("\nREFUSING TO REPLACE THE LIVE GENERATION: the server's pointer was not read or "
+              "is empty, so nothing shows whether a live generation is recorded. Check "
+              f"{SERVER_GENERATIONS}/../{POINTER} on the server. (A first deployment, with no "
+              "pointer, is `check-live --none`.)\n", file=sys.stderr)
+        return 5
+    if not GENERATION_ID.fullmatch(gen):
+        print(f"\nREFUSING TO REPLACE THE LIVE GENERATION: the server's pointer holds {gen!r}, "
+              "which is not a generation id. Investigate the server before publishing.\n",
+              file=sys.stderr)
+        return 5
+    why = live_problem(root / gen, db_path)
+    if why:
+        print(f"\nREFUSING TO REPLACE live generation {gen}: {why}.\n{_recovery_steps(gen)}",
+              file=sys.stderr)
+        return 5
+    print(f"Live generation {gen} is receipted and archived (every published call is in the archive).")
+    return 0
 
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="Build or confirm a publication generation.")
     sub = ap.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("build", help="freeze output/ into a new generation; prints its id last")
+    b = sub.add_parser("build", help="freeze output/ into a new generation; prints its id last")
+    b.add_argument("--weeks", type=int, default=1, choices=(1, 2),
+                   help="whole Mon-Fri work weeks the publication covers (frozen in the manifest)")
+    b.add_argument("--current-week", action="store_true",
+                   help="cover THIS week's Mon-Fri whatever day it is (frozen in the manifest)")
     r = sub.add_parser("receipt", help="record that GEN is live, after reading the server back")
     r.add_argument("generation")
     r.add_argument("--served-pointer", required=True)
     r.add_argument("--served-sha", required=True)
-    c = sub.add_parser("check-live", help="exit 5 if the live generation GEN is not fully recorded")
+    r.add_argument("--recovery", action="store_true",
+                   help="late receipt for a live generation that has none (see check-live)")
+    r.add_argument("--served-manifest-sha", default=None,
+                   help="with --recovery: SHA-256 of the server's copy of manifest.json")
+    c = sub.add_parser("check-live", help="exit 5 unless the live generation GEN is proven "
+                                          "recorded (or --none: the server has no pointer)")
     c.add_argument("generation", nargs="?", default="")
+    c.add_argument("--none", action="store_true", dest="none_live",
+                   help="the server confirmed it has no CURRENT_GENERATION (first deployment)")
     a = ap.parse_args(argv)
     if a.cmd == "check-live":
-        gen = (a.generation or "").strip()
-        if not gen:
-            print("No generation is live yet.")
-            return 0
-        if not (PUBLICATION_ROOT / gen).is_dir():
-            print(f"WARNING: live generation {gen} was not built on this machine; cannot "
-                  "check its receipt/archive here.", file=sys.stderr)
-            return 0
-        why = unfinished(PUBLICATION_ROOT / gen)
-        if why:
-            print(f"\nREFUSING TO REPLACE live generation {gen}: {why}.\n"
-                  f"Finish it first (same generation, nothing rebuilt):\n"
-                  f"  ssh <remote> sha256sum <repo>/output/generations/{gen}/{CALLS_FILE}\n"
-                  f"  python -m publishing.generation receipt {gen} --served-pointer {gen} --served-sha <sha>\n"
-                  f"  python -m publishing.archive_calls --published --generation {gen}\n"
-                  f"  python -m cron.cron_weekly_digest --generation {gen}\n", file=sys.stderr)
-            return 5
-        print(f"Live generation {gen} is receipted and archived.")
-        return 0
+        return check_live(a.generation, none_live=a.none_live)
     try:
         if a.cmd == "build":
-            m = build_generation()
+            m = build_generation(weeks=a.weeks, current_week=a.current_week)
+            w = m["reporting_window"]
             print(f"Built generation {m['generation_id']} ({m['files'][CALLS_FILE]['rows']} calls, "
-                  f"model {m['model_version']})")
+                  f"model {m['model_version']}, reporting window {w['start']}..{w['end']})")
             print(m["generation_id"])
         else:
-            rec = write_receipt(PUBLICATION_ROOT / a.generation, a.served_pointer, a.served_sha)
-            print(f"Generation {rec['generation_id']} confirmed live at {rec['published_at']}")
+            if not (PUBLICATION_ROOT / a.generation).is_dir():
+                raise GenerationError(f"no generation {a.generation} under {PUBLICATION_ROOT}")
+            rec = write_receipt(PUBLICATION_ROOT / a.generation, a.served_pointer, a.served_sha,
+                                recovery=a.recovery, served_manifest_sha256=a.served_manifest_sha)
+            print(f"Generation {rec['generation_id']} confirmed live at {rec['published_at']}"
+                  + (" (LATE receipt: recovery)" if rec.get("recovered") else ""))
     except GenerationError as e:
         print(f"\nPUBLICATION FAILED: {e}\n", file=sys.stderr)
         return 4

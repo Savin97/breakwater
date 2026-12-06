@@ -244,15 +244,23 @@ def test_an_altered_generation_is_never_archived(published_setup, monkeypatch):
     assert not canon.exists()
 
 
-def test_a_stale_publication_is_not_archived(published_setup, monkeypatch):
+def test_a_stale_publication_is_archived_as_a_recovery_with_its_original_time(
+        published_setup, monkeypatch, capsys):
+    """Was `test_a_stale_publication_is_not_archived`. Refusing a verified generation for
+    its age deadlocked against `generation check-live` (which refuses to replace a live,
+    unarchived generation). Archiving records what was public, so age is no reason to
+    refuse — but it is labelled a recovery and keeps the receipt's published_at."""
     canon, gen_dir, _ = published_setup
     monkeypatch.setattr(guard, "current_branch", lambda repo=None: "master")
+    pub = G.load_publication(gen_dir)
+    monkeypatch.setattr(AC, "_utcnow", lambda: pub.published_at + pd.Timedelta(days=3))
+    assert AC.main(["--published", "--generation", gen_dir.name]) == 0
+    assert "RECOVERY" in capsys.readouterr().out
+    rows = _rows(canon)
+    assert len(rows) > 0
+    assert (pd.to_datetime(rows["published_at"], utc=True) == pub.published_at).all()
     import json
-    rec = json.loads((gen_dir / G.RECEIPT).read_text())
-    rec["published_at"] = (pd.Timestamp.now(tz="UTC") - pd.Timedelta(days=3)).isoformat()
-    (gen_dir / G.RECEIPT).write_text(json.dumps(rec))
-    assert AC.main(["--published", "--generation", gen_dir.name]) == 3
-    assert not canon.exists()
+    assert json.loads((gen_dir / G.ARCHIVED).read_text())["recovery"] is True
 
 
 def test_the_receipt_requires_the_served_generation_and_bytes(tmp_path, monkeypatch):
@@ -296,14 +304,17 @@ def test_check_live_blocks_a_live_generation_until_receipted_and_archived(publis
     receipt = (gen_dir / G.RECEIPT).read_text()
     (gen_dir / G.RECEIPT).unlink()
     assert G.main(["check-live", gen]) == 5                         # live, no receipt
-    assert f"receipt {gen} --served-pointer {gen}" in capsys.readouterr().err
+    assert f"receipt {gen} --recovery --served-pointer {gen}" in capsys.readouterr().err
     (gen_dir / G.RECEIPT).write_text(receipt)
     assert G.main(["check-live", gen]) == 5                         # receipt, not archived
     assert AC.main(["--published", "--generation", gen]) == 0
     assert (gen_dir / G.ARCHIVED).exists()
     assert G.main(["check-live", gen]) == 0                         # fully recorded
-    assert G.main(["check-live", ""]) == 0                          # first publication
-    assert G.main(["check-live", "built-elsewhere"]) == 0           # warned, not blocked
+    assert G.main(["check-live", "--none"]) == 0                    # server: no pointer
+    # 2026-12-03: these two used to pass (exit 0) and let an unrecorded live generation be
+    # replaced. An unread/empty pointer and a generation not on this machine now refuse.
+    assert G.main(["check-live", ""]) == 5
+    assert G.main(["check-live", "20990101T000000Z-0123456789"]) == 5
 
 
 def test_finishing_an_interrupted_generation_keeps_its_own_calls(published_setup, monkeypatch):

@@ -7,7 +7,8 @@ from utilities.data_utilities import (
     merge_prices_earnings_dates,
     map_sector_data_to_main_df,
     assert_df_fresh)
-from utilities.db_utilities import join_iv, join_eps_estimates, incremental_of_full_ingestion_from_db
+from utilities.db_utilities import (join_iv, join_eps_estimates, incremental_of_full_ingestion_from_db,
+                                    assert_no_open_price_issues)
 def stage2(lookback_days=None):
     """
     Stage 2 — Data Ingestion.
@@ -25,6 +26,8 @@ def stage2(lookback_days=None):
     """
     print("--------------------\nStage 2 - Data Ingestion...")
     con = duckdb.connect(DB_PATH)    
+    # A stock whose price basis ingestion could not establish must not reach any output.
+    assert_no_open_price_issues(con)
     prices_df, earnings_df = incremental_of_full_ingestion_from_db(con, lookback_days)
     stock_data_df = con.execute("SELECT * FROM stock_data ORDER BY stock").fetch_df()
 

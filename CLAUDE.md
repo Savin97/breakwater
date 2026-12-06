@@ -24,16 +24,29 @@ other way round until the rebuild is ready. The user commits; give them the `-m`
   then refuses loudly (exit 3, branch printed) before anything public. No override. On
   master (since 2026-10-14, audit H1–H3): `publishing.generation build` freezes the calls +
   history parquets into an immutable **generation** (`output/publication/<id>/`, manifest
-  with SHA-256s, the artifact's model version, the reference checksum); the run refuses
+  with SHA-256s, the artifact's model version, the reference checksum and the **reporting
+  window**); the run refuses
   (exit 4) unless the droplet's `git rev-parse HEAD` equals this commit; the generation is
   uploaded to `output/generations/<id>/`; `publishing.generation check-live` refuses (exit 5)
-  to replace a live generation that has no receipt or was never archived (its calls were
-  public; it prints how to finish that SAME generation); then one atomic `mv` of
+  to replace a live generation unless it is PROVEN recorded (2026-12-03): its directory is
+  here, every file matches the manifest, the receipt is valid and bound to it, archived.json
+  names it and its artifact, and the prediction archive holds every call it published. A
+  missing directory, an empty/unread pointer or a non-id pointer refuse; only
+  `check-live --none` (the droplet answered "no pointer file": first deployment) passes
+  without a generation, and an ssh or `cat` failure stops the workflow before it. The
+  refusal prints how to finish that SAME generation from its original files: rsync it
+  back from the droplet (the workflow copies receipt.json and archived.json there too, so
+  the original published_at survives losing this machine's copy); only if no valid receipt
+  exists, `receipt --recovery` (needs the served calls AND manifest hashes; published_at =
+  confirmation time, never earlier; `recovered: true`; archived as a RECOVERY; never
+  mailed; an invalid receipt is kept as receipt.rejected-*.json); then archive. No
+  override: if no verified copy exists anywhere, replacing it is a manual decision outside
+  the tools. Then one atomic `mv` of
   `output/CURRENT_GENERATION` makes it live and removes the old flat parquets (a dashboard
   still on old code shows nothing rather than stale calls); the served pointer and
   calls-file hash are read back and
-  `publishing.generation receipt` writes `receipt.json` (`published_at`, UTC) only if they
-  match. The dashboard (`streamlit_dash/data.py`) reads the pointer on every page run and
+  `publishing.generation receipt` writes `receipt.json` (`published_at`, UTC, and the
+  manifest's SHA-256) only if they match. The dashboard (`streamlit_dash/data.py`) reads the pointer on every page run and
   caches per generation, recomputes days-to-earnings from today's NY date and drops
   reported events — no manual cache clear, no stale calls after a publication.
 - *Archival*: `python -m publishing.archive_calls --published --generation <id>`, after the
@@ -43,9 +56,23 @@ other way round until the rebuild is ready. The user commits; give them the `-m`
   call in a later generation adds nothing (the first publication stands); a changed call
   appends a revision — the original is never overwritten, even the same day. The WRITER
   (`archive_calls()`, not only the CLI) refuses the canonical DB without a verified receipt
-  and off master, and stamps the artifact's model version, not config's. Window: the whole
-  Mon-Fri work week the digest mails, so the record is *first eligible weekly-window calls*.
-  Any other target (`BREAKWATER_PREDICTIONS_DB=…`) is scratch and allowed anywhere.
+  and off master, and stamps the artifact's model version, not config's. **No age limit**
+  (2026-12-03): archiving records what was public, so a verified generation is archived
+  however late — labelled `RECOVERY` past 24 h, `recovery: true` in `archived.json` — with
+  its receipt's original `published_at`, generation, artifact, calls and window (never the
+  recovery time). Otherwise a failed archive step deadlocked against `check-live`. Any
+  other target (`BREAKWATER_PREDICTIONS_DB=…`) is scratch and allowed anywhere.
+- *Reporting window* (2026-12-03): decided ONCE, at `generation build`, by
+  `work_week_window` on the **New York** date of the build (`--weeks`, `--current-week` go to
+  `build`), frozen in `manifest.json` (bound to the receipt by hash) and read by the archive
+  and the digest through `publishing.generation.resolve_window` — never recomputed on a
+  retry. Options passed to a retry may only restate it (a different window is refused);
+  a generation without a frozen window is refused, never given today's week. Selection is
+  `in_work_week_window`: inside the bounds AND a weekday (a two-week window's middle
+  weekend is excluded). The archive still records only events dated on or after the NY day
+  of publication; the record is *first eligible weekly-window calls*. Defaults of
+  `work_week_window` / `week_block_window` are NY dates (`time_utilities.today_ny`), never
+  the host's `date.today()`.
 - *Track-record eligibility* (`utilities/db_utilities.py`): 0.4.0, not void, `score_asof_date <
   earnings_date`, and **published before the announcement** — `read_track_record(con,
   announcements)` trusts an announcement time only if it was observed at or after itself
@@ -55,15 +82,19 @@ other way round until the rebuild is ready. The user commits; give them the `-m`
 - *Digest*: `python -m cron.cron_weekly_digest --generation <id>`. A real send (SMTP
   credentials set) requires master AND `--generation`, and reads the calls and the attached
   PDF reports (frozen into the generation at build) only from the verified bundle — never
-  `output/`, which may have changed since; a receipt older than 24 h is refused. Without
-  credentials it previews from `output/upcoming_df.parquet` on any branch.
+  `output/`, which may have changed since, for the generation's frozen window; a receipt
+  older than 24 h is refused (mailing it would present old calls as this week's). Without
+  credentials it previews from `output/upcoming_df.parquet` on any branch, for today's NY
+  week.
 - Partial failure: any step failing stops the run (set -e). Code check or upload fails →
   nothing live, nothing archived. Activation done but the read-back does not match → no
   receipt, nothing archived or mailed; investigate what the droplet serves. Receipt written
-  but archive fails → rerun `--published --generation <id>` within 24 h (idempotent).
+  but archive fails → rerun `--published --generation <id>` (idempotent, any time later).
   Archive succeeds (`archived.json` written) → digest fails → resend with `--generation <id>`.
-`testing/test_deploy_guard.py`, `testing/test_publication.py`, `testing/test_predictions_db.py`
-and `testing/test_dashboard_freshness.py` pin all of this.
+  This machine's generation directory lost → check-live refuses; restore it from the droplet.
+`testing/test_deploy_guard.py`, `testing/test_publication.py`, `testing/test_publication_recovery.py`,
+`testing/test_live_generation.py`,
+`testing/test_predictions_db.py` and `testing/test_dashboard_freshness.py` pin all of this.
 
 The complete methodology research (Phase 3–5 evaluation, Model C research code, options,
 SEC and fundamentals experiments, vendor tooling, audit scripts and artifacts) is preserved
@@ -231,11 +262,44 @@ Every forward-looking consumer reads the event frame's pending rows (`pending_ev
   provider's current basis (returns inside them unchanged), every rescale logged in
   `price_basis_log`. Never go back to appending only dates after the global max: that left
   MNST's 2026-08-11 split as a −51.7% reaction and a 497-stock hole on 2026-05-19..21.
-  Existing damage is repaired by the same function with `since="2026-02-11"` — run on the
-  DROPLET DB only, after review. Validated 2026-10-15 on a disposable copy (audit file §6):
+  Existing damage is repaired by the same function with `since="2026-02-09"` (was
+  `"2026-02-11"` until 2026-12-03; see the evidence rule below) — run on the DROPLET DB only,
+  after review, on a copy that is verified and then swapped in. Validated 2026-10-15 on a disposable copy (audit file §6):
   MNST fixed, May hole filled, no pre-window change beyond float rounding, rerun-safe; it
   changes 30 2026 outcomes > 0.1%, adds 19, and moves one live call (MNST → Normal). It
   fetches ACTIVE stocks only: inactive POOL/TAP keep two small 2026 basis errors.
+  Revalidated 2026-12-03 (audit file §8): also corrects the mid-session closes and the
+  BKNG/CVNA split artifacts; BKNG High Alert → Elevated, MNST Elevated → Normal.
+  Revalidated again 2026-12-03 from Feb 9 (audit file §9): same rows, outcomes within
+  2.6e-7 of the Dec 3 repair, same label and tier changes.
+- **The basis factor must be established, not read off one row** (2026-12-03). The first
+  `BASIS_EVIDENCE_SESSIONS` (3) common sessions must agree on fresh/stored within
+  `BASIS_EVIDENCE_TOL` (5e-4: download noise ≤ 1e-7, Alpha Vantage vs Yahoo dividend
+  adjustments ≤ 2.9e-4, a mid-session row up to 4.3%). Otherwise the stock is left
+  UNCHANGED and recorded in `price_integrity_issues`; stage 2 refuses to build anything
+  while one is open (`assert_no_open_price_issues`), and only a reconciliation whose window
+  starts on or before the refused one clears it: `since=<earlier clean session>,
+  stocks=[...]`. Not a median: a basis change later in the window is replaced anyway, one at
+  the seam must refuse. Accepted spreads above 1e-5 are logged. The old one-row factor is
+  why a routine window starting on 2026-10-26 silently moved the mid-session error into
+  the rescaled history of 164 stocks (up to 4%). The repair starts on Feb 9 so the three
+  evidence sessions are all Alpha Vantage rows (from Feb 11 the 2nd and 3rd are old yfinance
+  appends on another basis: 26 stocks would be refused). **Ordinary ingestion refuses the
+  legacy DB** (rows on both sides of 2026-02-11, no `price_repairs` marker) with
+  `PriceRepairRequired` before fetching anything; the repair (`since` ≤ 2026-02-09, all
+  stocks) writes the marker, as does a first load of an empty DB. A targeted repair does not.
+  `testing/test_price_basis_evidence.py`.
+- **Only completed sessions are stored** (2026-12-03). The yfinance request ends at
+  `time_utilities.last_completed_session()` — the last NYSE session whose scheduled close
+  (13:00 on early-close days) plus `PRICE_CLOSE_SETTLE_HOURS` (2 h) has passed, from the
+  exchange calendar compared as absolute instants (host timezone and DST play no part) —
+  and `validate_fresh_closes` drops any provider row after it, on a non-session date, with
+  a missing/non-positive price or a conflicting duplicate, before it is written or used for
+  the basis factor. A run during market hours stores through the previous session. The 2 h
+  allowance is a policy, not a guarantee that Yahoo's bar is final; the 45-day re-fetch
+  overwrites a late revision on the next run. `testing/test_price_completed_sessions.py`.
+  The legacy Alpha Vantage path (`ingest_all_stocks`, `incremental=False`, paid key, not
+  used) still appends whatever the provider returns, including a partial current day.
 - **Event identities come from the catalog**, not from price rows on the report date
   (`pipeline/events._completed_event_rows`): a report day with no price row keeps its event,
   with `anchor_session_status` `unresolved_price_gap` / `unresolved_no_session`; report-day

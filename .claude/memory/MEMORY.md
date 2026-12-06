@@ -21,7 +21,47 @@ done*, replace it with the thing being done.
   (tickers, scores, outcomes) explained the score-ceiling problem instantly after
   several paragraphs of AUCs and confidence intervals had not.
 
-## Current state — updated 2026-10-20
+## Current state — updated 2026-12-03
+
+- **2026-12-03 (second task of the day), two more safeguards, UNCOMMITTED on
+  methodology-rebuild** (on top of the 2026-12-03 fixes below; nothing merged, pushed,
+  deployed, mailed; canonical DBs, reference, snapshot, output/ parquets unchanged). Write-up:
+  `output/fixes_2026_12_03b/REPORT.md`. (1) `generation check-live` now passes only when the
+  live generation is PROVEN recorded (dir here, files = manifest, valid receipt bound to it,
+  archived.json naming it, every published call in the archive) or `--none` (droplet says no
+  pointer). Workflow: unreadable pointer stops (exit 5); receipt.json + archived.json copied
+  to the droplet's generation dir; `receipt --recovery` writes a late receipt (published_at =
+  confirmation time, never mailed). (2) Price basis factor needs 3 agreeing common sessions
+  (tol 5e-4) else stock left unchanged + `price_integrity_issues` row → stage 2 refuses;
+  ordinary ingestion refuses the legacy DB (`PriceRepairRequired`) until the repair marker
+  (`price_repairs`). **The repair is now `since="2026-02-09"`** (Feb 11 would be refused for
+  26 stocks — Feb 12/13 are old yfinance appends on another basis); revalidated = Dec 3
+  results within 2.6e-7. Tests 785 pass + the 2 known DOC failures. Next (Michael): review,
+  commit (messages in REPORT.md §8), merge master into rebuild, production procedure in
+  REPORT.md §6 (supersedes the Dec 3 one).
+
+## Earlier — 2026-12-03
+
+- **2026-12-03, four pre-merge fixes on methodology-rebuild (UNCOMMITTED; nothing merged,
+  pushed, deployed, mailed; canonical DBs, reference, snapshot, output/ parquets unchanged —
+  hashes in `output/fixes_2026_12_03/`).** Full write-up: `output/fixes_2026_12_03/REPORT.md`.
+  (A1) archive_calls has no age limit for a verified generation — labelled RECOVERY, keeps the
+  receipt's published_at; digest keeps 24 h. (A2) reporting window decided once at
+  `generation build` from the NY date, frozen in manifest.json, receipt stores the manifest
+  SHA-256, archive + digest read it via `generation.resolve_window`; retry options may only
+  restate it; no-window generations refused. Found + fixed: a `--weeks 2` window published
+  the Saturday in its middle (`in_work_week_window`). `work_week_window` defaults to NY date.
+  (B4) price ingestion stores only completed sessions (`time_utilities.last_completed_session`:
+  close + 2 h, NYSE calendar) and validates provider rows (`validate_fresh_closes`). (B3) repair
+  `since="2026-02-11"` revalidated on disposable copies (audit file §8): matches Nov 29;
+  BKNG HA→Elevated, MNST Elevated→Normal; AES (active) gets no yfinance data — unrepaired.
+  **Hazard found:** the repair must run BEFORE the first routine reconciling run on the
+  production DB (a window starting on a mid-session close bakes it in: 164 stocks, up to 4%).
+  Tests 721 pass + the 2 known DOC 2023-02-07 failures (unchanged). Next (Michael): review,
+  commit A then B (messages in REPORT.md §9), merge master (8391e42) into rebuild, then the
+  merge/deploy + production repair procedure in REPORT.md §7 (superseded later that day: since Feb 9).
+
+## Earlier — 2026-10-20
 
 - **2026-10-20, master weekly run + new results chart (UNCOMMITTED on methodology-rebuild).**
   Ran `scripts/full_workflow.sh` on master (Michael ran it; the auto-mode classifier blocks

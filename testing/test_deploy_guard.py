@@ -46,6 +46,7 @@ exit 0
     (bindir / "ssh").write_text(f"""#!/bin/sh
 echo "SSH $*" >> "{log}"
 case "$*" in
+  *"echo NO_LIVE_GENERATION"*) [ -n "$STUB_POINTER_FAIL" ] && exit 255; echo "${{STUB_LIVE_GEN:-gen-previous}}";;
   *"rev-parse HEAD"*) echo "${{STUB_REMOTE_HEAD}}";;
   *"cat "*CURRENT_GENERATION*) if grep -q "mv -f CURRENT_GENERATION.tmp" "{log}"; then echo "{GEN}"; else echo "${{STUB_LIVE_GEN:-gen-previous}}"; fi;;
   *sha256sum*) echo "deadbeef  /x/upcoming_df.parquet";;
@@ -65,12 +66,12 @@ exit 0
     return root
 
 
-def _run(tmp_path, branch, remote_head=None, receipt_exit=0, check_exit=0):
+def _run(tmp_path, branch, remote_head=None, receipt_exit=0, check_exit=0, **stub):
     root = _sandbox(tmp_path, branch)
     head = subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"], text=True).strip()
     env = {**os.environ, "PATH": f"{tmp_path / 'bin'}:{os.environ['PATH']}",
            "STUB_REMOTE_HEAD": remote_head or head, "STUB_RECEIPT_EXIT": str(receipt_exit),
-           "STUB_CHECK_EXIT": str(check_exit)}
+           "STUB_CHECK_EXIT": str(check_exit), **stub}
     r = subprocess.run(["bash", str(root / "scripts" / "full_workflow.sh")],
                        capture_output=True, text=True, env=env)
     log = (tmp_path / "calls.log").read_text() if (tmp_path / "calls.log").exists() else ""
@@ -158,6 +159,46 @@ def test_an_unrecorded_live_generation_is_never_replaced(tmp_path):
     assert any("check-live gen-previous" in l for l in lines)
     assert not any("mv -f CURRENT_GENERATION" in l for l in lines)
     assert not any("publishing.archive_calls" in l or "cron.cron_weekly_digest" in l for l in lines)
+
+
+def test_an_unreadable_live_pointer_stops_before_anything_is_replaced(tmp_path):
+    """2026-12-03: the pointer was read with `cat … || true`, so a failed ssh looked like
+    "no live generation" and the workflow replaced whatever was live."""
+    r, lines = _run(tmp_path, "master", STUB_POINTER_FAIL="1")
+    assert r.returncode == 5, r.stdout + r.stderr
+    assert "could not read the live generation pointer" in r.stderr
+    assert not any("check-live" in l for l in lines)
+    assert not any("mv -f CURRENT_GENERATION" in l for l in lines)
+    assert not any("publishing.archive_calls" in l or "cron.cron_weekly_digest" in l for l in lines)
+
+
+def test_first_deployment_is_said_explicitly(tmp_path):
+    """Only the server's positive answer "no pointer file" is a first deployment."""
+    r, lines = _run(tmp_path, "master", STUB_LIVE_GEN="NO_LIVE_GENERATION")
+    assert r.returncode == 0, r.stdout + r.stderr
+    check = _first(lines, "publishing.generation check-live")
+    assert lines[check].rstrip().endswith("check-live --none")
+    assert check < _first(lines, "mv -f CURRENT_GENERATION.tmp CURRENT_GENERATION")
+
+
+def test_an_empty_pointer_goes_to_check_live_as_empty(tmp_path):
+    r, lines = _run(tmp_path, "master", STUB_LIVE_GEN="")
+    check = lines[_first(lines, "publishing.generation check-live")]
+    assert "--none" not in check                 # check-live refuses "" (test_live_generation)
+
+
+def test_receipt_and_archive_confirmation_are_copied_beside_the_served_generation(tmp_path):
+    r, lines = _run(tmp_path, "master")
+    assert r.returncode == 0, r.stdout + r.stderr
+    dest = f"/output/generations/{GEN}/"
+    receipt = _first(lines, "publishing.generation receipt")
+    archive = _first(lines, "publishing.archive_calls")
+    digest = _first(lines, "cron.cron_weekly_digest")
+    up_receipt = next(i for i, l in enumerate(lines) if l.startswith("RSYNC ")
+                      and "receipt.json" in l and _rsync_dest(l).endswith(dest))
+    up_archived = next(i for i, l in enumerate(lines) if l.startswith("RSYNC ")
+                       and "archived.json" in l and _rsync_dest(l).endswith(dest))
+    assert receipt < up_receipt < archive < up_archived < digest
 
 
 def test_guard_outside_a_git_checkout_refuses(tmp_path):

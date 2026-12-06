@@ -10,7 +10,8 @@
 #   8    push recent_calls.json (paused)
 #   9    mail the digest (re-checks the branch itself before a real send)
 # Any failure stops the run (set -e): nothing is archived or mailed unless the generation
-# was verified as the one being served.
+# was verified as the one being served, and nothing replaces a live generation that is not
+# proven recorded (step 5: check-live).
 
 set -e
 
@@ -40,6 +41,11 @@ echo ""
 echo "=== [3/9] Freezing the publication generation ==="
 # An immutable copy of exactly what goes public (calls + history + manifest with hashes,
 # model version and reference checksum). Everything below refers to it by id.
+# The reporting window (Mon-Fri week) is decided HERE, once, from today's New York date,
+# and frozen in the manifest: the archive (step 7) and the digest (step 9) read it from
+# there, so a retry on another day — or from a host already in tomorrow — covers the same
+# week. For another window, pass --weeks 2 / --current-week to `build` (not to the later
+# steps, which refuse any option that would change the frozen window).
 GEN_ID="$("$VENV" -m publishing.generation build | tail -n 1)"
 GEN_DIR="$LOCAL_REPO/output/publication/$GEN_ID"
 if [ -z "$GEN_ID" ] || [ ! -d "$GEN_DIR" ]; then
@@ -64,10 +70,20 @@ echo "=== [5/9] Uploading generation $GEN_ID and making it live ==="
 rsync -avz "$LOCAL_REPO/output/full_df.parquet" "$REMOTE:$REMOTE_REPO/output/"
 # Uploaded into its own directory first: invisible until the pointer names it.
 rsync -avz "$GEN_DIR/" "$REMOTE:$REMOTE_REPO/output/generations/$GEN_ID/"
-# Never replace a live generation that is not fully recorded (receipt + archive): its calls
-# were public. check-live exits 5 and prints how to finish it.
-LIVE_GEN="$(ssh "$REMOTE" "cat $REMOTE_REPO/output/CURRENT_GENERATION 2>/dev/null || true")"
-"$VENV" -m publishing.generation check-live "$LIVE_GEN"
+# Never replace a live generation that is not PROVEN recorded (its files, receipt,
+# archived.json and every call in the archive, checked here): its calls were public.
+# check-live exits 5 and prints how to finish it from its original files. The pointer is
+# read so that "no pointer" (first deployment: NO_LIVE_GENERATION) and "could not read it"
+# (ssh or cat failed, or an empty file) are different answers; only the first may pass.
+if ! LIVE_GEN="$(ssh "$REMOTE" "cd $REMOTE_REPO/output && if [ -e CURRENT_GENERATION ]; then cat CURRENT_GENERATION; else echo NO_LIVE_GENERATION; fi")"; then
+  echo "REFUSING TO PUBLISH: could not read the live generation pointer on the droplet; nothing was replaced." >&2
+  exit 5
+fi
+if [ "$LIVE_GEN" = "NO_LIVE_GENERATION" ]; then
+  "$VENV" -m publishing.generation check-live --none
+else
+  "$VENV" -m publishing.generation check-live "$LIVE_GEN"
+fi
 # One atomic rename: viewers see the old generation or the new one, never a mix. The
 # pre-generation flat files are removed so a dashboard still running old code shows no
 # calls rather than stale ones.
@@ -80,12 +96,18 @@ SERVED_SHA="$(ssh "$REMOTE" "sha256sum $REMOTE_REPO/output/generations/$SERVED_P
 # Writes output/publication/$GEN_ID/receipt.json (published_at, UTC) only if the served
 # pointer and calls file match the generation; otherwise exits non-zero and the run stops.
 "$VENV" -m publishing.generation receipt "$GEN_ID" --served-pointer "$SERVED_POINTER" --served-sha "$SERVED_SHA"
+# A copy beside the served generation: if this machine's copy is lost, check-live's
+# recovery restores the ORIGINAL receipt (and published_at) from the droplet.
+rsync -avz "$GEN_DIR/receipt.json" "$REMOTE:$REMOTE_REPO/output/generations/$GEN_ID/"
 
 echo ""
 echo "=== [7/9] Archiving the published calls ==="
 # Exactly the verified generation, stamped with its receipt's publication time. This is
 # the ONLY writer of the canonical archive, and it refuses anything without a receipt.
+# If this step fails, rerun the same command later: archiving a verified generation has
+# no age limit and keeps the original published_at (it records, it does not publish).
 "$VENV" -m publishing.archive_calls --published --generation "$GEN_ID"
+rsync -avz "$GEN_DIR/archived.json" "$REMOTE:$REMOTE_REPO/output/generations/$GEN_ID/"
 
 echo ""
 echo "=== [8/9] Pushing recent_calls.json to harbor_webpage ==="
@@ -111,7 +133,8 @@ echo "=== [9/9] Sending weekly digest ==="
 # email can only ever describe the run that just produced it — a Monday cron could
 # fire before this script and mail last week's tiers with nothing to show for it.
 # It mails the verified generation's calls and reports (never output/, which may have
-# changed since) and refuses one that went live more than 24h ago.
+# changed since), for the generation's frozen window, and refuses one that went live
+# more than 24h ago.
 "$VENV" -m cron.cron_weekly_digest --generation "$GEN_ID"
 
 echo ""

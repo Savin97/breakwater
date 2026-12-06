@@ -5,6 +5,7 @@ from dotenv import load_dotenv
 from pathlib import Path
 
 from config import STOCK_LIST_PATH
+from utilities.time_utilities import today_ny
 # ------------------------------------------------------------
 # Formatting utilities 
 # ------------------------------------------------------------
@@ -174,14 +175,29 @@ def work_week_window(today=None, weeks: int = 1, current_week: bool = False):
 
     Ends on Friday, never Sunday: a handful of stocks carry source dates landing on a
     weekend, which are bad data rather than real events.
+
+    `today` defaults to the NEW YORK calendar date (utilities.time_utilities.today_ny),
+    never the host's: at 20:00 on a New York Monday a Swiss host's `date.today()` is
+    already Tuesday, which would select next week. A publication freezes the window it
+    chose in its generation manifest (publishing/generation.py) so the archive and the
+    digest never recompute it.
     """
-    today = pd.Timestamp(today if today is not None else date.today()).normalize()
+    today = pd.Timestamp(today if today is not None else today_ny()).normalize()
     if current_week or today.weekday() == 0:
         start = today - timedelta(days=today.weekday())          # Monday of this week
     else:
         start = today + timedelta(days=7 - today.weekday())      # Monday of next week
     end = start + timedelta(days=4 + 7 * (max(weeks, 1) - 1))    # Friday of the last block
     return start, end
+
+
+def in_work_week_window(dates, start, end) -> pd.Series:
+    """True where a date lies in [start, end] AND on a weekday — the one selection rule for
+    a reporting window. A two-week window runs Monday to the following Friday, so the
+    weekend in its middle has to be excluded by the day, not by the bounds; weekend
+    earnings dates are bad source data, never published or archived calls."""
+    d = pd.to_datetime(pd.Series(dates))
+    return d.between(pd.Timestamp(start), pd.Timestamp(end)) & (d.dt.weekday < 5)
 
 
 def week_block_window(weeks_back: int | None = None, weeks_forward: int | None = None,
@@ -225,7 +241,7 @@ def week_block_window(weeks_back: int | None = None, weeks_forward: int | None =
 
     if weeks_back < 1:
         raise ValueError("weeks_back must be >= 1")
-    today = pd.Timestamp(today if today is not None else date.today()).normalize()
+    today = pd.Timestamp(today if today is not None else today_ny()).normalize()
     if today.weekday() >= 5:                       # Sat/Sun: this week's Mon-Fri is done
         today = today + timedelta(days=7 - today.weekday())
     this_monday = today - timedelta(days=today.weekday())

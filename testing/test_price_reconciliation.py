@@ -37,6 +37,12 @@ def _db(rows):
     return con
 
 
+def _mark_repaired(con):
+    FP._ensure_basis_log(con)
+    con.execute("INSERT INTO price_repairs VALUES (?, now(), ?, ?, 1, '')",
+                [FP.REPAIR_NAME, FP.REQUIRED_REPAIR_SINCE.date(), FP.REQUIRED_REPAIR_SINCE.date()])
+
+
 def _stub(monkeypatch, provider: pd.DataFrame, stocks=("AAA",)):
     monkeypatch.setattr(FP, "read_stocks_to_fetch", lambda con, active_only=False: list(stocks))
     def download(tickers, start, end):
@@ -112,6 +118,10 @@ def test_older_history_is_rescaled_by_one_factor_so_its_returns_do_not_change(mo
     hist = 80 * np.cumprod(1 + rng.normal(0, 0.01, len(early)))
     stored = [("AAA", d, p) for d, p in zip(early, hist)] + [("AAA", d, 100.0) for d in S[:30]]
     con = _db(stored)
+    # History on both sides of 2026-02-11 is the legacy-DB shape, which ordinary ingestion
+    # refuses until the one-time repair (testing/test_price_basis_evidence.py); this test
+    # is about the rescale itself, so its DB is marked repaired.
+    _mark_repaired(con)
     provider = pd.DataFrame({"stock": "AAA", "date": S, "price": [99.0] * len(S)})  # a dividend
     _stub(monkeypatch, provider)
     FP.incremental_ingest_all_prices_yf(con, today=TODAY)

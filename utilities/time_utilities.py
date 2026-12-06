@@ -55,6 +55,20 @@ def now_ny() -> datetime:
     return datetime.now(NY_TZ).replace(tzinfo=None)
 
 
+def today_ny(at: datetime | None = None):
+    """The New York calendar date at instant `at` (tz-aware; default now).
+
+    The one "what day is it" for anything that picks a reporting week: a run at 20:00 on a
+    New York Monday is Monday here even on a Swiss or Israeli host, where `date.today()`
+    already says Tuesday and would select the following week.
+    """
+    if at is None:
+        return now_ny().date()
+    if at.tzinfo is None:
+        raise ValueError("today_ny needs a tz-aware instant")
+    return at.astimezone(NY_TZ).date()
+
+
 def to_ny_wall_clock(dt: datetime) -> datetime:
     """Render an instant as naive New York wall clock.
 
@@ -71,6 +85,50 @@ def to_ny_wall_clock(dt: datetime) -> datetime:
 def utc_to_ny_wall_clock(dt: datetime) -> datetime:
     """Render a naive UTC instant as naive New York wall clock."""
     return dt.replace(tzinfo=timezone.utc).astimezone(NY_TZ).replace(tzinfo=None)
+
+
+# How long after a session's SCHEDULED close (16:00 ET, 13:00 on early-close days) its daily
+# candle is accepted as that session's close. The exchange calendar says when trading
+# stopped; it cannot say when the provider's daily bar holds the official closing-auction
+# price instead of the last intraday trade. Two hours is a conservative margin for
+# Yahoo's daily bars, not a guarantee — which is why price ingestion also re-fetches and
+# replaces a 45-day window on every run (ingestion/fetch_prices), so a late revision by the
+# provider is overwritten on the next run instead of persisting.
+PRICE_CLOSE_SETTLE_HOURS = 2
+
+
+def _nyse_schedule(start, end):
+    import pandas_market_calendars as mcal
+    return mcal.get_calendar("NYSE").schedule(start_date=start, end_date=end)
+
+
+def nyse_sessions(start, end) -> list:
+    """Every NYSE regular-session date in [start, end] (holidays and weekends excluded)."""
+    return [d.date() for d in _nyse_schedule(start, end).index]
+
+
+def last_completed_session(at: datetime | None = None,
+                           settle_hours: float = PRICE_CLOSE_SETTLE_HOURS):
+    """The latest NYSE session whose closing price may be stored at instant `at`
+    (tz-aware; default now): its scheduled close plus `settle_hours` has passed.
+
+    Before the open, during the session and within the settle allowance after the close,
+    that is the PREVIOUS session; weekends and holidays fall back to the last trading day;
+    early closes (13:00 ET) count from 13:00. Instants are compared absolutely, so the host
+    timezone and DST play no part.
+    """
+    import pandas as pd
+
+    ts = pd.Timestamp(at if at is not None else datetime.now(timezone.utc))
+    if ts.tzinfo is None:
+        raise ValueError("last_completed_session needs a tz-aware instant")
+    ts = ts.tz_convert("UTC")
+    day = ts.tz_convert(NY_TZ).date()
+    sched = _nyse_schedule(day - pd.Timedelta(days=20), day)
+    done = sched[sched["market_close"] + pd.Timedelta(hours=settle_hours) <= ts]
+    if done.empty:
+        raise RuntimeError(f"no completed NYSE session in the 20 days before {day}")
+    return done.index[-1].date()
 
 
 def nyse_is_open(at: datetime | None = None) -> bool:

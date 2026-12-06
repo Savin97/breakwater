@@ -8,8 +8,11 @@ Runs LOCALLY, as the last step of scripts/full_workflow.sh — not on the drople
 A real send mails exactly what customers were served: `--generation GEN` names the
 verified publication generation (publishing/generation.py), and the calls AND the attached
 PDF reports are read from that immutable bundle after its hashes and receipt are checked —
-never from output/, which a later pipeline run may have rewritten. Without SMTP
-credentials (a local preview) output/upcoming_df.parquet is still read as before.
+never from output/, which a later pipeline run may have rewritten. The reporting window is
+the one frozen in that generation's manifest at build (publishing/generation.resolve_window)
+— the same window the archive records — never one recomputed from the day the email is
+retried. Without SMTP credentials (a local preview) output/upcoming_df.parquet is still
+read as before, with the window of today's NEW YORK date.
 Two things are only available here: the PDF reports it attaches (written by stage5,
 which the droplet does not run) and the DIGEST_SMTP_* credentials. Triggering it from
 the workflow also removes a race: a Monday cron could fire before the weekly run and
@@ -34,7 +37,8 @@ from dotenv import load_dotenv
 
 from utilities.output_utilities import latest_run_output_dir
 from publishing.guard import PublicationRefused, require_production_branch
-from utilities.data_utilities import work_week_window
+from utilities.data_utilities import in_work_week_window, work_week_window
+from utilities.time_utilities import today_ny
 from report.recommendations_builder import PERCENTILE_EXPLAINER, TIER_BANDS, UNSCORED_NOTE
 from scoring.model_b import HIGH_ALERT, ELEVATED, UNSCORED, display_score, sort_by_risk
 
@@ -74,19 +78,24 @@ def _load_company_names() -> dict:
     return pd.read_csv(COMPANY_NAMES, usecols=["ticker", "name"]).set_index("ticker")["name"].to_dict()
 
 
+def _window(weeks: int = 1, current_week: bool = False, window=None):
+    """(start, end): the publication's frozen window when given, else the work-week rule
+    on today's New York date (local preview only)."""
+    if window is not None:
+        return window
+    return work_week_window(today=today_ny(), weeks=weeks, current_week=current_week)
+
+
 def _select_stocks(df: pd.DataFrame, company_names: dict,
-                   weeks: int = 1, current_week: bool = False) -> pd.DataFrame:
-    # Always a whole Mon-Fri work week — see work_week_window. The predictions snapshot
-    # selects on the same window, so the table records exactly what was emailed.
+                   weeks: int = 1, current_week: bool = False, window=None) -> pd.DataFrame:
+    # Always a whole Mon-Fri work week — see work_week_window. The archive selects on the
+    # same (frozen) window, so the table records exactly what was emailed.
     # df is upcoming_df: one row per pending event, Model B fields already attached.
-    start, cutoff = work_week_window(weeks=weeks, current_week=current_week)
+    start, cutoff = _window(weeks, current_week, window)
     all_latest = df.copy()
     all_latest["company_name"] = all_latest["stock"].map(company_names)
-    mask = (
-        all_latest["risk_tier"].isin([HIGH_ALERT, ELEVATED]) &
-        (all_latest["earnings_date"] >= start) &
-        (all_latest["earnings_date"] <= cutoff)
-    )
+    mask = (all_latest["risk_tier"].isin([HIGH_ALERT, ELEVATED]).to_numpy() &
+            in_work_week_window(all_latest["earnings_date"], start, cutoff).to_numpy())
     return sort_by_risk(all_latest[mask]).reset_index(drop=True)
 
 
@@ -115,11 +124,13 @@ def _table_row(r, has_iv: bool) -> str:
     </tr>"""
 
 
-def _select_unscored(df: pd.DataFrame, weeks: int = 1, current_week: bool = False) -> list[str]:
+def _select_unscored(df: pd.DataFrame, weeks: int = 1, current_week: bool = False,
+                     window=None) -> list[str]:
     """Tickers reporting in the digest window that Model B cannot rank. Named in the email
     so leaving them out of the flagged table cannot read as 'low risk'."""
-    start, cutoff = work_week_window(weeks=weeks, current_week=current_week)
-    m = (df["risk_tier"] == UNSCORED) & (df["earnings_date"] >= start) & (df["earnings_date"] <= cutoff)
+    start, cutoff = _window(weeks, current_week, window)
+    m = ((df["risk_tier"] == UNSCORED).to_numpy()
+         & in_work_week_window(df["earnings_date"], start, cutoff).to_numpy())
     return sorted(df.loc[m, "stock"])
 
 
@@ -260,23 +271,38 @@ def _send(recipients: list[str], subject: str, html: str, attachments: list[tupl
 
 # ── Entry point ───────────────────────────────────────────────────────────────
 
-def _published_generation(generation: str):
-    """(calls, reports_dir) of a VERIFIED generation: every file matches its manifest and
-    the receipt says it was the one served. Refuses anything else."""
+def _utcnow() -> pd.Timestamp:
+    """The current instant (UTC). One function so tests can pin the clock."""
+    return pd.Timestamp.now(tz="UTC")
+
+
+def _published_generation(generation: str, weeks: int | None = None,
+                          current_week: bool | None = None):
+    """(calls, reports_dir, window) of a VERIFIED generation: every file matches its
+    manifest, the receipt says it was the one served, and the window is the one frozen in
+    its manifest (options given again must restate it). Refuses anything else — and a
+    generation older than 24 h, or whose receipt was written late (`receipt --recovery`):
+    mailing it would present old calls as this week's."""
     from publishing.generation import (PUBLICATION_ROOT, REPORTS, GenerationError,
-                                       load_publication)
+                                       load_publication, resolve_window)
     try:
         pub = load_publication(PUBLICATION_ROOT / generation)
+        window = resolve_window(pub, weeks, current_week)
     except GenerationError as e:
         raise PublicationRefused(f"REFUSING TO SEND: {e}") from e
-    age = (pd.Timestamp.now(tz="UTC") - pub.published_at).total_seconds() / 3600
+    if pub.recovered_receipt:
+        raise PublicationRefused(f"REFUSING TO SEND: generation {generation} has a late "
+                                 "(recovered) receipt — it went live at an unrecorded time "
+                                 "before it, so mailing it could present old calls as new")
+    age = (_utcnow() - pub.published_at).total_seconds() / 3600
     if age > MAX_PARQUET_AGE_HOURS:
         raise PublicationRefused(f"REFUSING TO SEND: generation {generation} went live "
                                  f"{age:.1f}h ago (limit {MAX_PARQUET_AGE_HOURS}h)")
-    return pd.read_parquet(pub.calls_path), str(pub.calls_path.parent / REPORTS)
+    return pd.read_parquet(pub.calls_path), str(pub.calls_path.parent / REPORTS), window
 
 
-def run_weekly_digest(weeks: int = 1, current_week: bool = False, generation: str | None = None):
+def run_weekly_digest(weeks: int | None = None, current_week: bool | None = None,
+                      generation: str | None = None):
     if SMTP_USER and SMTP_PASS:
         # A real send is publication: production branch only (publishing/guard.py), and
         # only the verified generation the dashboard serves.
@@ -285,9 +311,10 @@ def run_weekly_digest(weeks: int = 1, current_week: bool = False, generation: st
             raise PublicationRefused("REFUSING TO SEND: a real send needs --generation "
                                      "(the verified publication generation)")
     if generation is not None:
-        df, reports_dir = _published_generation(generation)
-        print(f"Digest from publication generation {generation}")
-        return _run(df, weeks, current_week, reports_dir)
+        df, reports_dir, window = _published_generation(generation, weeks, current_week)
+        print(f"Digest from publication generation {generation}, reporting window "
+              f"{window[0].date()}..{window[1].date()}")
+        return _run(df, reports_dir=reports_dir, window=window)
 
     if not os.path.exists(PARQUET_PATH):
         print(f"Parquet not found: {PARQUET_PATH} — run the pipeline first.")
@@ -302,18 +329,21 @@ def run_weekly_digest(weeks: int = 1, current_week: bool = False, generation: st
               f"(limit {MAX_PARQUET_AGE_HOURS}h). Run the pipeline first.")
         return
 
-    return _run(pd.read_parquet(PARQUET_PATH), weeks, current_week)
+    return _run(pd.read_parquet(PARQUET_PATH),
+                window=_window(weeks or 1, bool(current_week)))
 
 
-def _run(df: pd.DataFrame, weeks: int, current_week: bool, reports_dir: str | None = None):
+def _run(df: pd.DataFrame, reports_dir: str | None = None, window=None):
+    """One email for `window` (start, end): selection, heading, subject and the unscored
+    notice all use that one window."""
     company_names = _load_company_names()
-    stocks_df     = _select_stocks(df, company_names, weeks=weeks, current_week=current_week)
-    start_dt, end_dt = work_week_window(weeks=weeks, current_week=current_week)
+    start_dt, end_dt = window
+    stocks_df     = _select_stocks(df, company_names, window=window)
     week_of       = start_dt.strftime("%B %d, %Y")
     date_range    = f"{start_dt.strftime('%b %d')} – {end_dt.strftime('%b %d, %Y')}"
     subject       = f"Breakwater Monday Earnings Risk Radar — {date_range}"
     html          = _build_html(stocks_df, week_of, date_range=date_range,
-                                unscored=_select_unscored(df, weeks=weeks, current_week=current_week))
+                                unscored=_select_unscored(df, window=window))
     recipients    = _load_subscribers()
 
     attachments = _collect_reports(stocks_df["stock"].tolist(), reports_dir)
@@ -331,11 +361,13 @@ def _run(df: pd.DataFrame, weeks: int, current_week: bool, reports_dir: str | No
 if __name__ == "__main__":
     import argparse
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--weeks", type=int, default=1, choices=(1, 2),
-                    help="how many whole work weeks to cover (default 1)")
-    ap.add_argument("--current-week", action="store_true",
+    ap.add_argument("--weeks", type=int, default=None, choices=(1, 2),
+                    help="how many whole work weeks to cover (default 1). With --generation "
+                         "the window is the one frozen at publication; this may only restate it")
+    ap.add_argument("--current-week", action="store_const", const=True, default=None,
                     help="cover THIS week's Mon-Fri whatever day it is run, instead of "
-                         "the next complete work week")
+                         "the next complete work week (with --generation: may only restate "
+                         "the frozen window)")
     ap.add_argument("--generation", help="the verified publication generation to mail "
                                           "(required for a real send)")
     args = ap.parse_args()

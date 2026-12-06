@@ -32,6 +32,34 @@ LEGACY_STALE_SCORE_NOTE = (
     "row, i.e. inherited from its previous completed event (Issue 2, audit Q4); no score "
     "cutoff recorded.")
 
+# Stocks whose price basis ingestion could not establish (ingestion/fetch_prices): left
+# unchanged, and nothing downstream may be built while one is open.
+PRICE_ISSUES_TABLE = "price_integrity_issues"
+
+
+class PriceIntegrityError(RuntimeError):
+    """An open price-integrity problem: stage 2 refuses to build anything on it."""
+
+
+def assert_no_open_price_issues(con) -> None:
+    """Refuse when ingestion recorded a stock whose basis it could not establish. Its
+    stored prices may hold a wrong row at the seam, and nothing built on them may reach a
+    published call; the extended repair (fetch_prices, `since=` earlier) clears it."""
+    exists = con.execute("SELECT 1 FROM information_schema.tables WHERE table_name = ?",
+                         [PRICE_ISSUES_TABLE]).fetchone()
+    if not exists:
+        return
+    rows = con.execute(f"SELECT stock, window_start, detail FROM {PRICE_ISSUES_TABLE} "
+                       "ORDER BY stock").fetchall()
+    if rows:
+        listing = "\n".join(f"  {s} (window from {w}): {d}" for s, w, d in rows)
+        raise PriceIntegrityError(
+            f"REFUSING TO BUILD: {len(rows)} stock(s) have an unestablished price basis "
+            f"({PRICE_ISSUES_TABLE}):\n{listing}\nRepair each with a window reaching back "
+            "before the problem, e.g. incremental_ingest_all_prices_yf(con, since=<an earlier "
+            "session>, stocks=[...]) on a copy of the DB, verify, swap in.")
+
+
 def create_prices_table_if_not_exists(con):
     # ensure table exists (match your schema)
     con.execute("""
