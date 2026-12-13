@@ -1,0 +1,1 @@
+I need a solid way of comparing last week's predictions with the actual movememnts that ill get the week after. Take last week's predictions and this week's results file and comparet them, then build X posts.

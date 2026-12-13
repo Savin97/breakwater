@@ -21,7 +21,27 @@ done*, replace it with the thing being done.
   (tickers, scores, outcomes) explained the score-ceiling problem instantly after
   several paragraphs of AUCs and confidence intervals had not.
 
-## Current state — updated 2026-12-06
+## Current state — updated 2026-12-11
+
+- **2026-12-11, master (8391e42) merged INTO methodology-rebuild, NOT COMMITTED** (merge in
+  progress on e3d8ed6, all resolutions staged; nothing pushed, merged into master, deployed,
+  mailed; droplet not touched; price DB, reference, snapshot, output/ parquets unchanged).
+  Write-up + evidence: `output/release_preparation_2026_12_11/REPORT.md` (§8 commit message,
+  §10 ordered release checklist). Prediction archive reconciled to **604 rows** = 63 rebuild
+  + 541 master-only 0.3.1 calls (Oct 20 – Nov 29); every row of all 49 archive copies (12 git
+  blobs + local backups) present value for value; all void, no publication fields, track
+  record 0; 29 unpublished 0.4.0 rows in `output/model_b_validation/scratch_*` excluded.
+  Reconciliation is repeatable (`reconcile_archive.py`, content sha `79750a08…`). Original
+  canonical kept read-only: `archive_backups/predictions_local_worktree.duckdb` (`0dfae6cd…`).
+  Code: stage 5 and .gitignore kept from the rebuild (already had master's fixes); main.py
+  newline + todo.txt from master; master's Nov 8–29 notes merged below. Suite 814 pass +
+  the 2 known DOC failures; reference `--check` matches; snapshot validate 0 mismatches.
+  **Checklist order changed:** the repair needs the merged code on the droplet, so merge to
+  master + deploy code (crons stopped, flat legacy parquets moved aside) comes BEFORE the
+  repair and swap. Still to check on the droplet (no access here): `git status` and sha256
+  of its db/predictions.duckdb. Next (Michael): review, commit, then REPORT §10.
+
+## Earlier — 2026-12-06
 
 - **2026-12-06, repair recorded per stock + archive verified field by field, UNCOMMITTED on
   methodology-rebuild** (on top of 2705f77; nothing merged, pushed, deployed, mailed;
@@ -77,6 +97,69 @@ done*, replace it with the thing being done.
   Tests 721 pass + the 2 known DOC 2023-02-07 failures (unchanged). Next (Michael): review,
   commit A then B (messages in REPORT.md §9), merge master (8391e42) into rebuild, then the
   merge/deploy + production repair procedure in REPORT.md §7 (superseded later that day: since Feb 9).
+
+## Earlier — 2026-11-08 to 2026-11-29, master branch (0.3.1 weekly runs)
+
+Written on master and merged into methodology-rebuild on 2026-12-11; kept as written.
+Status in the rebuilt code: the intraday close is fixed (only completed sessions are stored,
+Dec 3); the stale chart is fixed (stage 5 writes the dashboard parquets first); a call can no
+longer be archived after its announcement (the archive records events on or after the NY day of
+publication and the track record requires publication before the announcement); results come
+from archived calls (`analysis/last_week_results.py`, `analysis/chart_last_week.py`). The CRWD
+2026-11-23 row is kept in the archive as published, void like every 0.3.1 call. The side files
+named below (`social_media_strategy.md` etc.) were condensed out of the rebuild's memory on
+2026-09-29; they remain in git history.
+
+### 2026-11-29 — X posts: results for Nov 23 week + radar for Nov 30 week
+
+- Pipeline had already run Sun Nov 29 20:48 (prices thru Fri Nov 27, calls saved, run_week 11-23).
+- Results scored from frozen `predictions` rows (Nov 23 batch) against **yfinance closes**, not DB:
+  DB's Nov 23 bar is the intraday-price bug (HPE 47.78 vs 48.02, CRWD 204.78 vs 208.97). The
+  auto `last_week_results.txt` is wrong because of it (HPE "ERN +16.8%" is a pre-report run-up).
+- 3d from last pre-announcement close: HA DELL +7.3, WDAY +1.5; Elev HPQ +15.1, HPE -11.0
+  (-16.3 d1), ADSK -1.5; Normal ADI -8.6 (-17.4 d1), DLTR +6.8 (+11.2 d1), BBY 7.4, J -7.0,
+  DE 6.6, MDT -5.3, SJM -4.5, A 2.3. 8%+: Elev 2/3, HA 0/2, Normal 1/8. **CRWD left out** (call
+  logged after it reported).
+- CPRT's Nov 19 date was wrong; the real date is Dec 1 BMO, so the earlier "CPRT +0.7%" result was not an earnings move.
+- This week: HA ULTA, NTAP★, CRM★; Elev COO, CPRT. Drafts in session scratchpad (not durable).
+- Still open: the frozen-call results tool (todo.txt), the intraday-close fix, the save_predictions `announce_ts_ny > now` fix.
+
+### 2026-11-23 — Weekly run (week of Nov 23) + X posts; two integrity bugs found, NOT fixed
+
+- Ran `main.py` (yfinance ingest) Mon ~14:00 ET, market open. Exit 0. Wrote ≤140-char X threads
+  (radar + last-week results) to scratchpad; user posts them by hand.
+- **Results must come from frozen calls, not a re-score.** `analysis/last_week_results.py` reads
+  tiers from the CURRENT full_df. The right source is `predictions_first_call` joined to prices,
+  anchored on the last close BEFORE `announce_ts_ny` (BMO -> prior close). The model's own
+  `reaction_3d` anchors on close(earnings_date), so it MISSES the day-0 move of every BMO reporter
+  (TSN +8.7% showed as +1.9%). Scratch script did this; user's todo.txt asks for it as a real tool.
+- **BUG: intraday price stored as the close.** A run during market hours inserts today's partial
+  price and the insert-only ingest never corrects it. Nov 16 rows are wrong (TSN 62.67 vs 63.95,
+  INTU 348.02 vs 345.56); Nov 23 rows will be too. Fix: skip/overwrite today's bar if market open.
+- **BUG: post-announcement call recorded.** CRWD reported 2026-11-23 pre-market (05:00, EPS in DB,
+  -10.7% intraday) and was scored + saved to `predictions.duckdb` the same afternoon as High Alert.
+  save_predictions clamps to `>= today`, should be `announce_ts_ny > now`. Row not deleted — user's call.
+- Last week (frozen 0.3.1 calls, thru Fri Nov 20, SPY -8.6% that week): High Alert NVDA -19.3%,
+  WSM -15.2%, PANW +6.4% (3/3 >=5%, 2/3 >=8%); Elevated KEYS -7.1%, CPRT +0.7%; Normal misses
+  INTU -12.8%, TSN +8.7%, TJX +8.0%.
+- Marketing rules: `marketing/positioning.md` (Jul) supersedes the stricter Jun
+  `social_media_strategy.md` — Breakwater name + historical base rates are allowed.
+
+### 2026-11-08 — Weekly run (week of Nov 9); stale-chart bug fixed in stage5
+
+- **Bug fixed (uncommitted at time of writing):** `pipeline/stage5.py` called
+  `generate_weekly_earnings_chart()` BEFORE `generate_streamlit_df()`, but the chart reads
+  `output/upcoming_df.parquet`, which that call writes, so every published weekly chart was
+  drawn from the PREVIOUS run's upcoming_df. Visible symptom this week: the chart showed TECH (which
+  had already reported Nov 6) and left out TDG, with percentiles off by about 1. The chart call now runs after
+  the export. Any chart already posted from an earlier run may have used week-old data.
+- **Hazard:** do NOT call `generate_weekly_earnings_chart()` standalone in a fresh process.
+  Its table writes call `get_run_output_dir()`, which rmtree's today's `output_<date>/` on
+  first call per process, wiping the PDFs, recent_calls.json and the PNG it just saved. I did this
+  by accident; recovered by re-running stages 2-5. `social_media_strategy.md`'s
+  "run report/chart_weekly.py" step is stale (the file is `analysis/chart_weekly.py`) and dangerous.
+- This run did `main.py` + a stage 2-5 rescore only. NOT done: droplet parquet push,
+  recent_calls.json push, weekly digest email (the rest of `scripts/full_workflow.sh`).
 
 ## Earlier — 2026-10-20
 

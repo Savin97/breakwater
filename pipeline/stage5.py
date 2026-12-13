@@ -27,6 +27,9 @@ def stage5(daily_df, events_df):
     generate_reports(events_df)
     generate_calendar(pending_events(events_df))
     generate_streamlit_df(events_df)
+    # Must follow generate_streamlit_df: the chart reads output/upcoming_df.parquet, which
+    # that call writes. Run before it, the chart silently draws the PREVIOUS run's week
+    # (master's 0.3.1 stage 5 did, until 2026-11-08).
     generate_weekly_earnings_chart()
     generate_last_week_results(events_df=events_df)
     generate_public_track_record(events_df=events_df)
