@@ -21,9 +21,26 @@ done*, replace it with the thing being done.
   (tickers, scores, outcomes) explained the score-ceiling problem instantly after
   several paragraphs of AUCs and confidence intervals had not.
 
-## Current state — updated 2026-12-11
+## Current state — updated 2026-12-19
 
-- **2026-12-11, master (8391e42) merged INTO methodology-rebuild, NOT COMMITTED** (merge in
+- **2026-12-19, corrected integration, NOT COMMITTED.** What happened: the Dec 11 merge was
+  committed locally on Dec 13 as `d5a22a2` but never pushed; right after, the 0.3.1
+  `full_workflow.sh` ran on master (12 published 0.3.1 calls of 2026-12-13 written to master's
+  archive; local `db/breakwater.duckdb` replaced by the droplet copy, `26a4f7d8…`); on Dec 19
+  that archive was committed on master with the merge's message reused (`1d01261`) and pushed.
+  So origin had master `1d01261`, methodology-rebuild `e3d8ed6`. Now: `origin/master` merged
+  INTO local methodology-rebuild (`d5a22a2`) with `--no-commit`; only conflict
+  `db/predictions.duckdb`, resolved with the re-reconciled archive: **616 rows** = 604 + the
+  12 Dec 13 calls (match the run's CSV), all void, track record 0, 67 archive copies fully
+  present, content sha `e5cb1049…`, file `c6ab116a…`. No code change vs `d5a22a2`; text diff vs
+  reviewed `e3d8ed6` identical to Dec 11. Suite: see the report (run per file because the
+  machine was out of memory with one process). Reference matches; snapshot 0 mismatches.
+  Write-up: `output/release_preparation_2026_12_19/REPORT.md` (§7 commit + push, §8 changes
+  to the Dec 11 checklist: expect 616 legacy rows; droplet predictions.duckdb = blob of its
+  HEAD). **Do not run the 0.3.1 workflow on master again before the release** (it re-creates
+  the archive conflict). Next (Michael): commit, push methodology-rebuild, then the checklist.
+
+- **2026-12-11, master (8391e42) merged INTO methodology-rebuild** (committed locally 2026-12-13 as `d5a22a2`, not pushed; was: merge in
   progress on e3d8ed6, all resolutions staged; nothing pushed, merged into master, deployed,
   mailed; droplet not touched; price DB, reference, snapshot, output/ parquets unchanged).
   Write-up + evidence: `output/release_preparation_2026_12_11/REPORT.md` (§8 commit message,
